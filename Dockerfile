@@ -4,7 +4,7 @@
 FROM python:3.13-slim
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends openssh-client sshpass tini ca-certificates iputils-ping \
+ && apt-get install -y --no-install-recommends openssh-client sshpass tini ca-certificates iputils-ping nmap \
  && rm -rf /var/lib/apt/lists/*
 
 # ansible 14.5.0 (Stand 2026-11-03, PyPI; bringt ansible-core 2.21.x mit); enthaelt ansible.windows / community.general

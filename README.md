@@ -113,6 +113,10 @@ Für Benutzer setzt der Admin die 2FA unter *Benutzer → Bearbeiten* zurück.
 *Maschinen → Netzwerk scannen*. Der Scan läuft aus dem Container heraus. Im normalen Docker-Netz (Bridge) werden
 Geräte über offene Ports und Ping gefunden; MAC-Adressen sieht der Container nur mit `--network host`.
 
+Im Netzplan (*Netz / Port scannen*) werden zuerst die erreichbaren Geräte gesucht (Ping, typische Ports), danach
+prüft nmap je Gerät die 1000 häufigsten TCP-Ports. Jedes fertige Gerät erscheint sofort in der Liste (⌛ = wird
+gerade geprüft); einzelne Geräte lassen sich mit *Ports scannen* in ihrer Zeile neu prüfen.
+
 ### Umgebungsvariablen
 
 | Variable         | Bedeutung                                          | Standard |
