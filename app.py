@@ -40,7 +40,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -2228,7 +2228,7 @@ def settings():
     for h in hosts():
         loc_count[h.get("location")] = loc_count.get(h.get("location"), 0) + 1
     return render_template("settings.html", pub=pub, sec=sec, ver=ver[0] if ver else "", auth=load("auth.json", {}),
-                           used=used, label=profile_label, locs=locations(), loc_count=loc_count, pnets=sorted(ipplan()["nets"], key=lambda x: ip_int(x["cidr"].split("/")[0])), conf=conf,
+                           used=used, label=profile_label, locs=locations(), loc_count=loc_count, pnets=loc_net_choices(suggest=False), dev_count=loc_device_count(), conf=conf,
                            fwn=fw_nets(conf), fwn_list=[x.strip() for x in fw_nets(conf).split(",")])
 
 
@@ -2295,8 +2295,11 @@ def location_action(f):
                     n["location"] = old
                 elif n["id"] not in want and n.get("location") == old:
                     n["location"] = ""
+            added = take_new_nets(d, {k: old for k in want if k.startswith("new:")})
             save("ipplan.json", d)
-            flash(f"Standort „{old}“: {sum(1 for n in d.get('nets', []) if n.get('location') == old)} Netz(e) zugeordnet.", "ok")
+            loc_prefix_cleanup(d)
+            flash(f"Standort „{old}“: {sum(1 for n in d.get('nets', []) if n.get('location') == old)} Netz(e) zugeordnet"
+                  + (f", davon {len(added)} neu in den Netzplan übernommen" if added else "") + ".", "ok")
             return
         if act == "save":
             name = f.get("name", "").strip()
@@ -4039,7 +4042,7 @@ def ad_dns_account():
     return a.get("bind_user") or "", a.get("bind_password") or ""
 
 
-def apply_dns_names(d, names, net=None, src=None):
+def apply_dns_names(d, names, net=None, src=None, nids=None):
     """{ip: [fqdn]} in die Eintraege uebernehmen (DNS-Name, weitere Namen). Rueckgabe: Anzahl geaenderter Eintraege.
     src = ID der DNS-Quelle: hat sie fuer das Netz Vorrang vor der Quelle des bisherigen Namens, wird ihr Name zum
     DNS-Namen (der bisherige rueckt zu den weiteren Namen). Ohne src (Netzscan) wird nur Fehlendes ergaenzt."""
@@ -4049,9 +4052,11 @@ def apply_dns_names(d, names, net=None, src=None):
             continue
         if net is not None and ipaddress.ip_address(e["ip"]) not in net:
             continue
+        if nids is not None and (entry_net(e, nets) or {}).get("id") not in nids:
+            continue
         new = [x.strip().rstrip(".").lower() for x in names[e["ip"]] if x and "." in x]
         if src and new and e.get("dns") and new[0] != e["dns"].lower() and e.get("dns_src") != "manuell":
-            order = dns_order(net_of(e["ip"], nets) or {})
+            order = dns_order(entry_net(e, nets) or {})
             rank = lambda k: order.index(k) if k in order else len(order)  # noqa: E731
             if rank(src) < rank(e.get("dns_src")) or e.get("dns_src") is None and src in order[:1]:
                 old = e["dns"]
@@ -4076,6 +4081,30 @@ def netplan_dns_names(n):
     zones = [z for z in {(n.get("domain") or "").lower()} if z]
     r = dns_names_axfr(servers, zones) if servers and zones else {}
     return r, ("" if r else ("Für alle DNS-Namen je IP: unter DNS-Quellen › Active Directory ein Konto zum Lesen angeben." if dcs else "")), [], None
+
+
+def entry_net(e, nets):
+    """Netz eines Eintrags. Gleiche Netze gibt es an mehreren Standorten (je Firewall): dann entscheidet das beim
+    Eintrag vermerkte Netz ("nid") bzw. die DHCP-Quelle ("dsrc"), sonst das kleinste passende Netz."""
+    ip = e.get("ip")
+    if not valid_ip(ip):
+        return None
+    a = ipaddress.ip_address(ip)
+
+    def has(n):
+        try:
+            return a in ipaddress.ip_network(n["cidr"], strict=False)
+        except ValueError:
+            return False
+    if e.get("nid"):
+        n = next((x for x in nets if x["id"] == e["nid"] and has(x)), None)
+        if n:
+            return n
+    if e.get("dsrc"):
+        c = [x for x in nets if x.get("dsid") == e["dsrc"] and has(x)]
+        if c:
+            return net_of(ip, c)
+    return net_of(ip, nets)
 
 
 def net_of(ip, nets):
@@ -4185,19 +4214,22 @@ def plan_rows():
             rows.append(dict(r, ip=r["new_ip"], src="ziel", from_ip=r["ip"]))
     ipc, macc = {}, {}
     for r in rows:
+        x = entry_net(r, d["nets"])
+        r["net"] = x["id"] if x else ""
+    for r in rows:
         if r.get("kind") not in ("alt", "virtuell"):
-            ipc[r["ip"]] = ipc.get(r["ip"], 0) + 1
+            ipc[(r["net"], r["ip"])] = ipc.get((r["net"], r["ip"]), 0) + 1
         if r.get("mac") and r.get("kind") != "alt" and r["src"] != "ziel":
             macc[r["mac"].upper()] = macc.get(r["mac"].upper(), 0) + 1
     nets = d.get("nets", [])
     for r in rows:
-        r["conflict"] = ipc.get(r["ip"], 0) > 1 and r.get("kind") not in ("alt", "virtuell")
+        r["conflict"] = ipc.get((r["net"], r["ip"]), 0) > 1 and r.get("kind") not in ("alt", "virtuell")
         r["macdup"] = bool(r.get("mac")) and r.get("kind") != "alt" and r["src"] != "ziel" and macc[r["mac"].upper()] > 1
         if r["macdup"]:  # wo die MAC sonst noch steht (IP, Name, Netz)
             r["macdup"] = []
             for o in rows:
                 if o is not r and (o.get("mac") or "").upper() == r["mac"].upper() and o.get("kind") != "alt" and o["src"] != "ziel":
-                    on = net_of(o["ip"], nets) if valid_ip(o["ip"]) else None
+                    on = entry_net(o, nets)
                     r["macdup"].append({"ip": o["ip"], "name": o.get("name") or "", "net": (on["name"] or on["cidr"]) if on else "ohne Netz"})
     rows.sort(key=lambda r: (ip_int(r["ip"]), r.get("kind") == "alt", r["src"] == "ziel", (r.get("name") or "").lower()))
     return d, rows
@@ -4282,11 +4314,8 @@ def netplan():
     loc_nets_migrate()
     d, rows = plan_rows()
     nets = sorted(d["nets"], key=lambda x: ip_int(x["cidr"].split("/")[0]))
-    for r in rows:
-        x = net_of(r["ip"], nets)
-        r["net"] = x["id"] if x else ""
     want = request.args.get("netz", "")
-    if request.args.get("ip"):
+    if request.args.get("ip") and not want:
         x = net_of(request.args["ip"], nets) if valid_ip(request.args["ip"]) else None
         want = x["id"] if x else "-"
     for x in nets:
@@ -4360,6 +4389,15 @@ def netplan_entry():
         d = load("ipplan.json", {})
         ents = d.setdefault("entries", [])
         old = next((x for x in ents if x["id"] == eid), None) if eid else None
+        for k in ("nid", "dsrc"):  # Netz bzw. DHCP-Quelle behalten (gleiche Netze an mehreren Standorten)
+            if (old or {}).get(k):
+                e[k] = old[k]
+        if not e.get("nid") and any(x["id"] == f.get("nid") for x in d.get("nets", [])):
+            e["nid"] = f.get("nid")
+        en = entry_net(e, d.get("nets", []))
+        if en:
+            e["nid"] = en["id"]
+            back = url_for("netplan", ip=e["ip"], netz=en["id"])
         if e["dns"]:  # selbst geaenderter DNS-Name wird von keiner Quelle mehr ueberschrieben
             e["dns_src"] = (old or {}).get("dns_src") if old and (old.get("dns") or "").lower() == e["dns"] else "manuell"
         if f.get("delete"):
@@ -4524,12 +4562,15 @@ def loc_nets_migrate():
 
 def dhcp_new_nets(d):
     """Von DHCP-Quellen gemeldete Netze, die im Netzplan noch fehlen (und sich mit keinem ueberschneiden)."""
-    have = [ipaddress.ip_network(x["cidr"], strict=False) for x in d.get("nets", [])]
+    have = [(ipaddress.ip_network(x["cidr"], strict=False), x.get("dsid")) for x in d.get("nets", [])]
     out = []
     for x in d.get("dhcp_nets") or []:
         net = ipaddress.ip_network(x["cidr"], strict=False)
-        if not any(net.overlaps(h) for h in have):
-            out.append(x)
+        if any(h == net and ds in (None, "", x.get("sid")) for h, ds in have):
+            continue  # schon im Netzplan (von dieser Firewall bzw. ohne Quelle)
+        if any(net.overlaps(h) and h != net for h, _ in have):
+            continue  # ueberschneidet sich mit einem anderen Netz
+        out.append(x)
     return sorted(out, key=lambda x: ip_int(x["cidr"].split("/")[0]))
 
 
@@ -4552,35 +4593,61 @@ def netplan_locations():
                         pick.setdefault(nid, names[int(i)])
                 for n in d.get("nets", []):
                     n["location"] = pick.get(n["id"], "")
-                added = []
-                for x in dhcp_new_nets(d):  # angehakte Netze aus den DHCP-Quellen gleich in den Netzplan uebernehmen
-                    if "new:" + x["cidr"] in pick and not any(ipaddress.ip_network(x["cidr"]).overlaps(
-                            ipaddress.ip_network(m["cidr"], strict=False)) for m in d.get("nets", [])):
-                        added.append(take_dhcp_net(d, x, pick["new:" + x["cidr"]]))
+                added = take_new_nets(d, pick)  # angehakte Netze aus den DHCP-Quellen gleich uebernehmen
                 save("ipplan.json", d)
                 loc_prefix_cleanup(d)
-            if added and not DHCP_STATE.get("running"):  # Reservierungen der neuen Netze eintragen
-                DHCP_STATE["running"] = True
-                start(dhcp_sync_job)
             flash(f"Standorte gespeichert: {len(pick)} Netz(e) zugeordnet"
                   + (f", davon {len(added)} neu in den Netzplan übernommen: " + ", ".join(n["name"] or n["cidr"] for n in added) if added else "")
                   + ".", "ok")
         else:
             location_action(f)
         return redirect(url_for("netplan_locations"))
+    return render_template("netloc.html", locs=locations(), nets=loc_net_choices())
+
+
+def loc_device_count():
+    """Belegte Adressen (Eintraege ausser "ausser Betrieb") je Standort, ueber das Netz des Eintrags."""
+    _, rows = plan_rows()
+    nets = {n["id"]: n for n in ipplan()["nets"]}
+    seen, out = set(), {}
+    for r in rows:
+        n = nets.get(r.get("net"))
+        if n and n.get("location") and r.get("kind") != "alt" and r.get("src") != "ziel" and (n["id"], r["ip"]) not in seen:
+            seen.add((n["id"], r["ip"]))
+            out[n["location"]] = out.get(n["location"], 0) + 1
+    return out
+
+
+def loc_net_choices(suggest=True):
+    """Netze fuer die Standort-Zuordnung: die im Netzplan und die noch nicht uebernommenen der DHCP-Quellen ("neu",
+    je Firewall; mit Vorschlag ueber fruehere IP-Anfaenge bzw. den Namen der Firewall)."""
     nets = [dict(x) for x in ipplan()["nets"]]
-    for x in dhcp_new_nets(load("ipplan.json", {})):  # noch nicht im Netzplan: Vorschlag ueber fruehere Praefixe/Namen
-        nets.append({"id": "new:" + x["cidr"], "name": x["name"], "cidr": x["cidr"], "vlan": x["vlan"], "new": x["src"],
-                     "location": net_location({"cidr": x["cidr"], "name": x["name"]}, x.get("src") or "")})
+    for x in dhcp_new_nets(load("ipplan.json", {})):
+        nets.append({"id": f'new:{x.get("sid", "")}:{x["cidr"]}', "name": x["name"], "cidr": x["cidr"], "vlan": x["vlan"], "new": x["src"],
+                     "location": net_location({"cidr": x["cidr"], "name": x["name"]}, x.get("src") or "") if suggest else ""})
     nets.sort(key=lambda x: ip_int(x["cidr"].split("/")[0]))
-    return render_template("netloc.html", locs=locations(), nets=nets)
+    return nets
+
+
+def take_new_nets(d, pick):
+    """Angehakte "neu"-Netze ({"new:<Quelle>:<CIDR>": Standort}) in den Netzplan uebernehmen. Rueckgabe: neue Netze."""
+    added = []
+    for x in dhcp_new_nets(d):
+        key = f'new:{x.get("sid", "")}:{x["cidr"]}'
+        if key in pick and x in dhcp_new_nets(d):
+            added.append(take_dhcp_net(d, x, pick[key]))
+    if added and not DHCP_STATE.get("running"):  # Reservierungen der neuen Netze eintragen
+        DHCP_STATE["running"] = True
+        start(dhcp_sync_job)
+    return added
 
 
 def take_dhcp_net(d, x, location=None):
     """Ein von einer DHCP-Quelle gemeldetes Netz in den Netzplan uebernehmen (d wird geaendert, nicht gespeichert)."""
     n = {"id": uuid.uuid4().hex[:8], "name": x["name"], "cidr": x["cidr"], "pools": x["pools"], "domain": x["domain"],
          "vlan": x["vlan"], "note": "", "dns": x["dns"], "gateway": x["gateway"], "dhcp_from": "", "dhcp_to": "",
-         "src": {k: x["src"] for k in ("gateway", "dns", "domain") if x[k]}, "ad_dc": ""}
+         "src": {k: x["src"] for k in ("gateway", "dns", "domain") if x[k]}, "ad_dc": "", "dsid": x.get("sid") or "",
+         "dsrc_name": x.get("src") or ""}
     n["location"] = net_location(n, x.get("src") or "") if location is None else location
     d.setdefault("nets", []).append(n)
     reclassify(d, n)
@@ -4603,7 +4670,7 @@ def netplan_take_nets():
         d = load("ipplan.json", {})
         nets, added = d.setdefault("nets", []), []
         for x in dhcp_new_nets(d):
-            if x["cidr"] not in want:
+            if f'{x.get("sid", "")}:{x["cidr"]}' not in want:
                 continue
             added.append(take_dhcp_net(d, x))
         save("ipplan.json", d)
@@ -4625,9 +4692,9 @@ def scan_kind(n, ip):
 
 def reclassify(d, n):
     """Automatisch angelegte (noch nicht bearbeitete) Eintraege eines Netzes neu einstufen, z. B. nach Aenderung des Pools."""
-    net = ipaddress.ip_network(n["cidr"], strict=False)
+    nets = d.get("nets", [])
     for e in d.get("entries", []):
-        if e.get("auto") in (True, "scan") and e.get("kind") in ("fest", "dynamisch", "unklar") and ipaddress.ip_address(e["ip"]) in net:
+        if e.get("auto") in (True, "scan") and e.get("kind") in ("fest", "dynamisch", "unklar") and (entry_net(e, nets) or {}).get("id") == n["id"]:
             e["kind"] = scan_kind(n, e["ip"])
 
 
@@ -4661,12 +4728,12 @@ def netplan_scan_job(nid):
             seen = {x["ip"] for x in found}
             snap_keys = (("name", "Hostname"), ("mac", "MAC"), ("dns", "DNS-Name"), ("fqdns", "weitere Namen"), ("aliases", "Kurznamen"))
             snap = {id(e): {k: json.dumps(e.get(k) or "") for k, _ in snap_keys} for e in ents
-                    if valid_ip(e["ip"]) and ipaddress.ip_address(e["ip"]) in net}
+                    if (entry_net(e, d["nets"]) or {}).get("id") == nid}
             new_list, gone_list = [], []
             for x in found:
                 name = (x["dns"].split(".")[0] if x["dns"] else "") or x["nb"]
                 mac = norm_mac(x["mac"])
-                ex = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt"]
+                ex = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt" and (entry_net(e, d["nets"]) or {}).get("id") == nid]
                 for e in ex:  # vorhandene Eintraege nur ergaenzen, nie ueberschreiben
                     ch = False
                     for k, v in (("name", name), ("mac", mac), ("dns", x["dns"])):
@@ -4681,7 +4748,7 @@ def netplan_scan_job(nid):
                     continue
                 ne = {"id": uuid.uuid4().hex[:10], "ip": x["ip"], "name": name, "mac": mac, "mac_fake": False,
                       "dns": x["dns"], "domain": "", "func": "", "kind": scan_kind(n, x["ip"]), "new_ip": "", "host": "",
-                      "note": "", "changed": stamp, "auto": "scan"}
+                      "note": "", "changed": stamp, "auto": "scan", "nid": nid}
                 add_names(ne, *x.get("aliases", []))
                 add_alias(ne, x["nb"])
                 ents.append(ne)
@@ -4689,12 +4756,12 @@ def netplan_scan_job(nid):
                 added += 1
             for e in list(ents):
                 if e.get("auto") in (True, "scan") and e.get("kind") == "dynamisch" and e["ip"] not in seen \
-                        and ipaddress.ip_address(e["ip"]) in net:
+                        and (entry_net(e, d["nets"]) or {}).get("id") == nid:
                     ents.remove(e)  # DHCP-Adresse ist wieder frei
                     gone_list.append({"ip": e["ip"], "name": e.get("name") or ""})
                     removed += 1
             if dnsn:
-                apply_dns_names(d, dnsn, net)
+                apply_dns_names(d, dnsn, net, nids={nid})
             upd_list = []  # was sich je Eintrag geaendert hat (vorher -> nachher)
             for e in ents:
                 old = snap.get(id(e))
@@ -4921,7 +4988,7 @@ def ad_source_run(src):
         if names or zs:
             with LOCK:
                 d = load("ipplan.json", {})
-                k = apply_dns_names(d, names, src=src["id"])
+                k = apply_dns_names(d, names, src=src["id"], nids=set(want))
                 for x in d.get("nets", []):
                     if x["id"] in want and zs:
                         x["zones"], x["zones_hidden"] = sorted(zs), hid
@@ -5592,7 +5659,19 @@ def dhcp_sync():
             return sid in dscope and (dscope[sid] is None or n["id"] in dscope[sid])
 
         def ok(sid, n):
-            return not scope.get(sid) or (n is not None and n["id"] in scope[sid])
+            return (not scope.get(sid) or (n is not None and n["id"] in scope[sid])) and \
+                (n is None or n.get("dsid") in (None, "", sid))  # Netz einer anderen Firewall (gleiches Netz, anderer Standort)
+        for n in nets:  # Netze ohne Quelle: meldet genau eine Firewall dieses Netz, gehoert es ab jetzt zu ihr
+            if not n.get("dsid"):
+                who = {sid for sid, r in got.items() for o in r.get("opts") or [] if o.get("cidr") == n["cidr"]}
+                if len(who) == 1:
+                    n["dsid"] = who.pop()
+            if n.get("dsid") in names:
+                n["dsrc_name"] = names[n["dsid"]]
+
+        def lease_net(sid, ip):
+            own = [n for n in nets if n.get("dsid") == sid]
+            return net_of(ip, own) or net_of(ip, [n for n in nets if not n.get("dsid")])
         for n in nets:
             net = ipaddress.ip_network(n["cidr"], strict=False)
             n["pools"] = [list(p) for p in dict.fromkeys(tuple(p) for sid, r in got.items() if ok(sid, n) for p in r["pools"]
@@ -5613,11 +5692,13 @@ def dhcp_sync():
         current = set()
         for sid, r in got.items():
             for x in r["leases"]:
-                if not ok(sid, net_of(x["ip"], nets)):
+                ln = lease_net(sid, x["ip"])
+                if not ok(sid, ln):
                     continue
-                current.add(x["ip"])
+                current.add((sid, x["ip"]))
                 kind = kinds[x["kind"]]
-                have = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt"]
+                have = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt"
+                        and (ln is None or (entry_net(e, nets) or {}).get("id") == ln["id"])]
                 for e in have:
                     for k in ("name", "mac"):
                         if x[k] and not e.get(k):
@@ -5629,9 +5710,9 @@ def dhcp_sync():
                     ents.append({"id": uuid.uuid4().hex[:10], "ip": x["ip"], "name": x["name"], "mac": x["mac"],
                                  "mac_fake": False, "dns": "", "domain": "", "func": "", "kind": kind, "new_ip": "",
                                  "host": hostmap.get(x["ip"], ""), "note": f"DHCP ({names[sid]})",
-                                 "changed": stamp, "auto": "dhcp", "dsrc": sid})
+                                 "changed": stamp, "auto": "dhcp", "dsrc": sid, "nid": ln["id"] if ln else ""})
         for e in list(ents):  # was die (erfolgreich abgefragte) Quelle nicht mehr meldet, ist wieder frei
-            if e.get("auto") == "dhcp" and e.get("dsrc") in got and e["ip"] not in current:
+            if e.get("auto") == "dhcp" and e.get("dsrc") in got and (e["dsrc"], e["ip"]) not in current:
                 ents.remove(e)
         for n in nets:  # gescannte Adressen nach dem (neuen) Pool als dynamisch/statisch einstufen
             reclassify(d, n)
@@ -5642,9 +5723,9 @@ def dhcp_sync():
                     net = ipaddress.ip_network(o.get("cidr") or "", strict=False)
                 except ValueError:
                     continue
-                if net.version != 4 or net.prefixlen < 16 or str(net) in seen:
+                if net.version != 4 or net.prefixlen < 16 or (str(net), sid) in seen:
                     continue
-                seen[str(net)] = {"cidr": str(net), "name": clean(o.get("name"), 60), "vlan": clean(str(o.get("vlan") or ""), 20),
+                seen[(str(net), sid)] = {"cidr": str(net), "name": clean(o.get("name"), 60), "vlan": clean(str(o.get("vlan") or ""), 20),
                                   "gateway": o.get("gateway") if valid_ip(o.get("gateway")) and ipaddress.ip_address(o["gateway"]) in net else "",
                                   "dns": ", ".join(x for x in o.get("dns") or [] if valid_ip(x)), "domain": (o.get("domain") or "").lower(),
                                   "pools": [list(p) for p in dict.fromkeys(tuple(p) for p in r["pools"]  # nur die eigene Quelle: gleiche Gaeste-Netze an mehreren Standorten
@@ -5747,9 +5828,6 @@ def netplan_export():
     from openpyxl.styles import Alignment, Font, PatternFill
     d, rows = plan_rows()
     nets = sorted(d["nets"], key=lambda x: ip_int(x["cidr"].split("/")[0]))
-    for r in rows:
-        x = net_of(r["ip"], nets)
-        r["net"] = x["id"] if x else ""
     fills = {"fest": "C6EFCE", "dhcp": "C6EFCE", "virtuell": "BDD7EE", "reserviert": "FFEB9C", "geplant": "FFEB9C",
              "alt": "FF9999", "dynamisch": "E4DFEC", "unklar": "EDEDED", "DHCP-Pool": "FCE4D6", "Netzadresse": "D9D9D9", "Broadcast": "D9D9D9", "Gateway": "D9D9D9"}
     head = ["#", "IP", "Hostname", "MAC", "MAC fiktiv", "DNS-Name", "Domain", "Funktion", "Typ", "Neue IP", "Maschine", "Notiz"]
@@ -6309,29 +6387,29 @@ p.dataset.t=p.textContent;p.insertBefore(b,p.firstChild)})
 <p class="mut small">{{ ('Zuletzt automatisch geprüft: ' ~ (conf.upd_last|de_date)) if conf.upd_last else 'Noch keine automatische Prüfung.' }}</p></div>
 <div class="card" id="standorte"><h2 style="margin-top:0">Standorte</h2>
 <p class="mut small">Reihenfolge = Reihenfolge in der Maschinenliste und im Netzplan. Die Netze kommen aus dem <a href="/netzplan">Netzplan</a> – jedes Netz gehört zu höchstens einem Standort. Neue Maschinen werden über ihre IP-Adresse automatisch dem Standort ihres Netzes zugeordnet.</p>
-<table><tr><th style="width:70px">Pos.</th><th>Name</th><th>Netze</th><th>Maschinen</th><th></th></tr>
+<table><tr><th style="width:70px">Pos.</th><th>Name</th><th>Netze</th><th>Maschinen / Geräte</th><th></th></tr>
 {% for l in locs %}{% set i = loop.index0 %}<tr>
 <td style="white-space:nowrap">{% if not loop.first %}<form class="inl" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="up"><input type="hidden" name="idx" value="{{i}}"><button title="nach oben">&#9650;</button></form>{% endif %}
 {% if not loop.last %}<form class="inl" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="down"><input type="hidden" name="idx" value="{{i}}"><button title="nach unten">&#9660;</button></form>{% endif %}</td>
 <td><form method="post" style="display:flex;gap:8px"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="save"><input type="hidden" name="idx" value="{{i}}">
 <input name="name" value="{{ l.name }}" style="flex:1"><button>Speichern</button></form></td>
-<td><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">{% for x in pnets if x.location == l.name %}<span class="tag" title="{{ x.cidr }}">{{ x.name or x.cidr }}</span>{% else %}{% if not l.nets %}<span class="mut small">keine</span>{% endif %}{% endfor %}
+<td><div style="display:flex;gap:10px;align-items:flex-start"><div style="display:flex;gap:6px;flex-wrap:wrap;flex:1">{% for x in pnets if x.location == l.name and not x.new %}<span class="tag" title="{{ x.cidr }}">{{ x.name or x.cidr }}</span>{% else %}{% if not l.nets %}<span class="mut small">keine</span>{% endif %}{% endfor %}
 {% for pre in l.nets %}<span class="tag" style="opacity:.7" title="frühere Angabe (Anfang der IP-Adresse) – dazu gibt es noch kein Netz im Netzplan">{{ pre }}*</span>{% endfor %}
-<button type="button" class="small" onclick="document.getElementById('ln{{i}}').showModal()">&#9998; Netze wählen</button></div>
+</div><button type="button" class="small" style="flex:none;white-space:nowrap" onclick="document.getElementById('ln{{i}}').showModal()">&#9998; Netze wählen</button></div>
 <dialog id="ln{{i}}"><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="nets"><input type="hidden" name="idx" value="{{i}}">
 <h2 style="margin-top:0;color:var(--text)">Netze für „{{ l.name }}“</h2>
 {% set avail = pnets|selectattr('location', 'in', ['', none, l.name])|list %}{% set taken = pnets|rejectattr('location', 'in', ['', none, l.name])|list %}
-{% if avail %}<table class="netsel"><tr><th style="width:30px"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th></tr>{% for x in avail %}<tr onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked}" style="cursor:pointer"><td><input type="checkbox" name="net" value="{{ x.id }}" {{ 'checked' if x.location == l.name }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td></tr>{% endfor %}</table>
+{% if avail %}<table class="netsel"><tr><th style="width:30px"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th><th>Quelle</th></tr>{% for x in avail %}<tr onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked}" style="cursor:pointer"><td><input type="checkbox" name="net" value="{{ x.id }}" {{ 'checked' if x.location == l.name }}></td><td>{{ x.name or x.cidr }}{% if x.new %} <span class="tag" title="noch nicht im Netzplan – wird beim Speichern übernommen">neu</span>{% endif %}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td><td class="small mut">{{ x.new or x.dsrc_name or '' }}</td></tr>{% endfor %}</table>
 {% else %}<p class="mut">{% if pnets %}Alle Netze sind schon anderen Standorten zugeordnet.{% else %}Im Netzplan gibt es noch keine Netze.{% endif %}</p>{% endif %}
 {% if taken %}<p class="mut small">{{ taken|length }} weitere Netze gehören schon zu anderen Standorten.</p>{% endif %}
 <p><button class="acc">Speichern</button> <button type="button" onclick="this.closest('dialog').close()">Abbrechen</button></p></form></dialog></td>
-<td>{{ loc_count[l.name] or 0 }}</td>
+<td style="white-space:nowrap;min-width:190px"><b>{{ loc_count[l.name] or 0 }}</b> Maschinen <span class="mut small">(Patchen)</span><div class="small mut" title="belegte Adressen in den Netzen dieses Standorts laut Netzplan">{{ dev_count.get(l.name, 0) }} Geräte im Netz</div></td>
 <td style="white-space:nowrap"><form method="post" style="display:flex;gap:6px" onsubmit="return confirm('Standort {{ l.name }} löschen?')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="delete"><input type="hidden" name="idx" value="{{i}}">
 {% if loc_count[l.name] %}<select name="move_to" style="width:180px;flex:none" title="Maschinen verschieben nach">{% for o in locs if o.name != l.name %}<option>{{ o.name }}</option>{% endfor %}</select>{% else %}<span style="width:180px;flex:none"></span>{% endif %}<button class="danger" style="min-width:190px">{{ 'Löschen + verschieben' if loc_count[l.name] else 'Löschen' }}</button></form></td></tr>{% endfor %}
 </table>
 <form method="post" style="margin-top:12px"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="location"><input type="hidden" name="act" value="add"><div class="grid">
 <div><label>Neuer Standort</label><input name="name" placeholder="z. B. Büro"></div>
-<div><button class="acc">+ Standort hinzufügen</button><div class="small mut">Netze danach mit „Netze wählen“ zuordnen</div></div></div></form></div>
+<div><label>Netze danach mit „Netze wählen“ zuordnen</label><button class="acc">+ Standort hinzufügen</button></div></div></form></div>
 <div class="card" id="passwort"><h2 style="margin-top:0">Admin-Passwort ändern</h2><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="form" value="password"><div class="grid">
 <div><label>Aktuelles Passwort</label><input name="old_password" type="password" autocomplete="current-password" required></div>
 <div><label>Neues Passwort (mind. 10 Zeichen)</label><input name="new_password" type="password" autocomplete="new-password" minlength="10" required></div>
@@ -6612,10 +6690,11 @@ NETLOC_T = """{% extends "base.html" %}{% block title %}Standorte{% endblock %}{
 {% if not nets %}<div class="card">Es gibt noch keine Netze – im <a href="/netzplan">Netzplan</a> Netze anlegen oder unter <a href="/netzplan/dhcp">DHCP-Quellen</a> eine Firewall anbinden.</div>{% else %}
 <form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="act" value="assign">
 <p class="mut small">Ein Netz kann nur zu einem Standort gehören: sobald es bei einem Standort angehakt ist, verschwindet es bei den anderen.{% if nets|selectattr('new')|list %} Netze mit <span class="tag">neu</span> kommen von den DHCP-Quellen und werden beim Speichern in den Netzplan übernommen; vorausgewählt nach den bisherigen Standort-Angaben.{% endif %}</p>
-<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(380px,1fr));gap:12px">
+<style>.locg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}@media(max-width:1100px){.locg{grid-template-columns:1fr}}.locg table.netsel td{white-space:nowrap}.locg .card{overflow-x:auto}</style>
+<div class="locg">
 {% for l in locs %}{% set i = loop.index0 %}<div class="card" style="margin:0"><h2 style="margin-top:0;color:var(--text)">&#128205; {{ l.name }} <span class="mut small lc" data-i="{{ i }}"></span></h2>
 <table class="netsel">{% for x in nets %}<tr data-net="{{ x.id }}" onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer">
-<td style="width:30px"><input type="checkbox" name="a" value="{{ i }}|{{ x.id }}" data-net="{{ x.id }}" onchange="locSync()" {{ 'checked' if x.location == l.name }}></td><td>{{ x.name or x.cidr }}{% if x.new %} <span class="tag" title="noch nicht im Netzplan – von {{ x.new }}">neu</span>{% endif %}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ ('VLAN ' ~ x.vlan) if x.vlan }}</td></tr>{% endfor %}</table>
+<td style="width:30px"><input type="checkbox" name="a" value="{{ i }}|{{ x.id }}" data-net="{{ x.id }}" onchange="locSync()" {{ 'checked' if x.location == l.name }}></td><td>{{ x.name or x.cidr }}{% if x.new %} <span class="tag" title="noch nicht im Netzplan – von {{ x.new }}">neu</span>{% endif %}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ ('VLAN ' ~ x.vlan) if x.vlan }}</td><td class="small mut">{{ x.new or x.dsrc_name or '' }}</td></tr>{% endfor %}</table>
 <div class="small mut none" style="display:none">alle Netze sind anderen Standorten zugeordnet</div></div>{% endfor %}
 </div>
 <p><button class="acc">Zuordnung speichern</button> <span class="small mut" id="free"></span></p></form>{% endif %}
@@ -6786,7 +6865,7 @@ tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel 
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
  <a class="btn {{ 'acc' if not loc }}" href="/netzplan?standort=">Alle <span class="mut small">{{ allnets|length }}</span></a>
  {% for l in nlocs %}<a class="btn {{ 'acc' if loc == l }}" href="/netzplan?standort={{ l|urlencode }}">{{ 'ohne Standort' if l == '-' else l }} <span class="mut small">{{ loc_counts[l] }}</span></a>{% endfor %}</div>{% endif %}
-<div class="bar">{% for x in nets %}<a class="btn netbtn {{ 'acc' if n and x.id == n.id }}" href="/netzplan?netz={{ x.id }}">{{ x.name or x.cidr }}<small>{{ x.cidr }} · {{ stats[x.id] }} belegt</small></a>{% endfor %}
+<div class="bar">{% set dupc = allnets|map(attribute='cidr')|list %}{% for x in nets %}<a class="btn netbtn {{ 'acc' if n and x.id == n.id }}" href="/netzplan?netz={{ x.id }}">{{ x.name or x.cidr }}<small>{{ x.cidr }} · {{ stats[x.id] }} belegt{% if x.dsrc_name and dupc.count(x.cidr) > 1 %} · {{ x.dsrc_name }}{% endif %}</small></a>{% endfor %}
 {% if orphans %}<a class="btn netbtn {{ 'acc' if not n }}" href="/netzplan?netz=-">Ohne Netz<small>{{ orphans|length }} Einträge</small></a>{% endif %}
 <button type="button" onclick="netDlg({})">+ Netz</button></div>
 <div class="bar">{% set mdhcp = n and not scanning and ("DHCP-Pool" in missing or "Gateway" in missing) %}{% set mdns = n and not scanning and ("DNS-Server" in missing or "Domain" in missing) %}{% set zhid = (n.zones_hidden or {}) if n else {} %}{% set incomplete = n and (missing or zhid) and not scanning %}{% set mdns = mdns or (n and zhid and not scanning) %}<span class="{{ 'warngrp' if incomplete else 'warngrp okgrp' if n else 'warngrp nogrp' }}" title="{% if incomplete %}{% if not sc %}Tipp: zuerst „Netz scannen“ – dabei werden DHCP-Server und DNS-Namen abgefragt. {% endif %}{% if "DHCP-Pool" in missing %}Ohne DHCP-Pool lässt sich nicht unterscheiden, welche Adressen dynamisch und welche statisch sind. {% endif %}Von Hand: „Netz bearbeiten“.{% else %}Gateway, DNS-Server, Domain und DHCP-Pool sind bekannt.{% endif %}">{% if incomplete %}<b>&#9888; {% if missing %}{% set dm = missing|select("in", ["DNS-Server", "Domain"])|list %}{% set om = missing|reject("in", ["DNS-Server", "Domain"])|list %}{% if om %}Fehlt: {{ om|join(", ") }}{% endif %}{% if om and dm %} · {% endif %}{% if dm %}{{ dm|join(" und ") }} {{ "fehlen" if dm|length > 1 else "fehlt" }}<span style="font-weight:normal"> – {% if dns_cov %}in {{ dns_cov|join(" / ") }} ist für dieses Netz {{ "nichts" if dm|length > 1 else "keine" }} eingetragen{% else %}für dieses Netz ist keine DNS-Quelle angegeben{% endif %}</span>{% endif %}{% endif %}{% if missing and zhid %} · {% endif %}{% if zhid %}Weitere Domain gefunden, aber nicht lesbar: {{ zhid|list|join(", ") }} – Zugriffsrechte prüfen{% endif %}</b>{% elif n %}<b>&#10004; Netz vollständig angegeben</b>{% else %}<b class="mut">Quellen</b>{% endif %}<a class="btn {{ "acc" if mdhcp }}" href="/netzplan/dhcp">&#128279; DHCP-Quellen</a><a class="btn {{ "acc" if mdns }}" href="/netzplan/dns-quellen">&#127760; DNS-Quellen</a></span>
@@ -6801,7 +6880,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 {% if newnets %}<details class="card" style="margin-bottom:12px" {{ 'open' if not nets }}><summary style="cursor:pointer"><b>&#128268; {{ newnets|length }} weitere Netze aus DHCP-Quellen</b> <span class="mut small">– noch nicht im Netzplan</span></summary>
 <form method="post" action="/netzplan/netze-uebernehmen" style="margin-top:10px"><input type="hidden" name="csrf" value="{{csrf}}">
 <table><tr><th><input type="checkbox" checked onclick="this.closest('table').querySelectorAll('input[name=cidr]').forEach(c=>c.checked=this.checked)"></th><th>Name</th><th>Netz</th><th>VLAN</th><th>Gateway</th><th>DNS-Server</th><th>Domain</th><th>DHCP-Pool</th><th>Quelle</th></tr>
-{% for x in newnets %}<tr><td><input type="checkbox" name="cidr" value="{{ x.cidr }}" checked></td><td>{{ x.name or '–' }}</td><td class="mono">{{ x.cidr }}</td><td>{{ x.vlan or '–' }}</td><td class="mono">{{ x.gateway or '–' }}</td>
+{% for x in newnets %}<tr><td><input type="checkbox" name="cidr" value="{{ x.sid }}:{{ x.cidr }}" checked></td><td>{{ x.name or '–' }}</td><td class="mono">{{ x.cidr }}</td><td>{{ x.vlan or '–' }}</td><td class="mono">{{ x.gateway or '–' }}</td>
 <td class="mono">{{ x.dns or '–' }}</td><td>{{ x.domain or '–' }}</td><td class="mono">{% for a, b in x.pools %}<div>{{ a }} – {{ b }}</div>{% else %}–{% endfor %}</td><td class="mut small">{{ x.src }}</td></tr>{% endfor %}</table>
 <div style="margin-top:10px"><button class="acc">Ausgewählte Netze übernehmen</button></div></form></details>{% endif %}
 {% if n %}<div class="card"><div style="display:flex;gap:10px;align-items:center"><h2 style="margin:0;color:var(--text)">{{ n.name or info.cidr }}</h2>{% if n.vlan %}<span class="tag">VLAN {{ n.vlan }}</span>{% endif %}
@@ -6834,7 +6913,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 {% else %}<tr {% if t.ip %}id="ip-{{ t.ip }}"{% endif %} class="free {{ t.cls }}{{ ' sel' if t.ip == sel_ip }}" data-ip="{{ t.ip }}" onclick="entDlg(this)"><td class="mut small">{{ t.n }}</td><td style="padding:3px 0">{% if t.online %}<span class="on" title="online beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}</td><td colspan="6" class="mut small">{{ t.label or 'frei' }}{% if t.online %} <span class="st-warn">– antwortet, aber kein Eintrag</span>{% endif %}</td><td class="small nw mut">{{ ((sc or {}).get("os") or {}).get(t.ip, "") if t.online }}</td><td>{{ portcell(t.ip) }}</td><td colspan="3"></td></tr>{% endfor %}
 {% endfor %}</table>
 
-<dialog id="ed"><form method="post" action="/netzplan/eintrag"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id"><input type="hidden" name="orig_ip">
+<dialog id="ed"><form method="post" action="/netzplan/eintrag"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id"><input type="hidden" name="nid" value="{{ n.id if n }}"><input type="hidden" name="orig_ip">
 <h2 style="margin-top:0;color:var(--text)" id="edt">Eintrag</h2><div class="grid">
 <div><label>IP-Adresse</label><input name="ip" required class="mono" placeholder="z. B. 192.168.0.15"></div>
 <div><label>Hostname</label><input name="name" placeholder="z. B. drucker-buero"></div>
