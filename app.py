@@ -40,7 +40,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.2.2"
+__version__ = "1.2.3"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -4220,15 +4220,16 @@ def plan_rows():
         if r.get("kind") not in ("alt", "virtuell"):
             ipc[(r["net"], r["ip"])] = ipc.get((r["net"], r["ip"]), 0) + 1
         if r.get("mac") and r.get("kind") != "alt" and r["src"] != "ziel":
-            macc[r["mac"].upper()] = macc.get(r["mac"].upper(), 0) + 1
+            k = (r["net"], r["mac"].upper())  # gleiche MAC nur im selben Netz ein Fehler (z. B. USB-LAN an mehreren Standorten)
+            macc[k] = macc.get(k, 0) + 1
     nets = d.get("nets", [])
     for r in rows:
         r["conflict"] = ipc.get((r["net"], r["ip"]), 0) > 1 and r.get("kind") not in ("alt", "virtuell")
-        r["macdup"] = bool(r.get("mac")) and r.get("kind") != "alt" and r["src"] != "ziel" and macc[r["mac"].upper()] > 1
+        r["macdup"] = bool(r.get("mac")) and r.get("kind") != "alt" and r["src"] != "ziel" and macc.get((r["net"], r["mac"].upper()), 0) > 1
         if r["macdup"]:  # wo die MAC sonst noch steht (IP, Name, Netz)
             r["macdup"] = []
             for o in rows:
-                if o is not r and (o.get("mac") or "").upper() == r["mac"].upper() and o.get("kind") != "alt" and o["src"] != "ziel":
+                if o is not r and o["net"] == r["net"] and (o.get("mac") or "").upper() == r["mac"].upper() and o.get("kind") != "alt" and o["src"] != "ziel":
                     on = entry_net(o, nets)
                     r["macdup"].append({"ip": o["ip"], "name": o.get("name") or "", "net": (on["name"] or on["cidr"]) if on else "ohne Netz"})
     rows.sort(key=lambda r: (ip_int(r["ip"]), r.get("kind") == "alt", r["src"] == "ziel", (r.get("name") or "").lower()))
@@ -4558,6 +4559,23 @@ def loc_nets_migrate():
         for x in locs:
             x["nets"] = [pre for pre in x.get("nets", []) if not prefix_covered(pre, d.get("nets", []))]
         save("locations.json", locs)
+
+
+def nets_with_sources(d=None):
+    """Netze des Netzplans (nach IP sortiert), je mit 'srcs' = Namen der DHCP-Quellen, von denen das Netz stammt:
+    die gespeicherte Quelle, sonst alle Quellen, die dieses Netz beim letzten Abgleich gemeldet haben."""
+    d = d or ipplan()
+    names = {x["id"]: x["name"] for x in dhcp_data()["sources"]}
+    seen = {}
+    for x in d.get("dhcp_nets") or []:
+        nm = names.get(x.get("sid")) or x.get("src")
+        if nm and nm not in seen.setdefault(x["cidr"], []):
+            seen[x["cidr"]].append(nm)
+    out = []
+    for n in d.get("nets", []):
+        one = n.get("dsrc_name") or names.get(n.get("dsid"))
+        out.append(dict(n, srcs=[one] if one else seen.get(n["cidr"], [])))
+    return sorted(out, key=lambda x: ip_int(x["cidr"].split("/")[0]))
 
 
 def dhcp_new_nets(d):
@@ -5111,7 +5129,7 @@ def dns_sources_page(edit):
     dh = dhcp_data()["sources"]
     return render_template("dnssrc.html", srcs=[hide(x) for x in dns_data()["sources"]], edit=hide(edit) if edit else None,
                            types=DNS_TYPES, hints=DNS_HINTS, dhcps=dh, dhcpnames={x["id"]: x["name"] for x in dh},
-                           nets=sorted(ipplan()["nets"], key=lambda x: ip_int(x["cidr"].split("/")[0])))
+                           nets=nets_with_sources())
 
 
 @app.post("/netzplan/scan")
@@ -5816,7 +5834,7 @@ def dhcp_sources():
     hide = lambda x: {k: v for k, v in x.items() if k != "password"} | {"has_pw": bool(x.get("password"))}  # noqa: E731
     return render_template("dhcp.html", srcs=[hide(x) for x in dhcp_data()["sources"]], edit=hide(edit) if edit else None,
                            test=test, types=DHCP_TYPES, hints=DHCP_HINTS, running=DHCP_STATE.get("running"),
-                           nets=sorted(ipplan()["nets"], key=lambda x: ip_int(x["cidr"].split("/")[0])),
+                           nets=nets_with_sources(),
                            hostlist=sorted(hosts(), key=lambda h: display_name(h).lower()),
                            report=DHCP_STATE.get("report"), dhcp_last=load("ipplan.json", {}).get("dhcp_last"))
 
@@ -6731,7 +6749,7 @@ DNSSRC_T = """{% extends "base.html" %}{% block title %}DNS-Quellen{% endblock %
 </div>
 <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px"><label class="plain"><input type="checkbox" name="enabled" value="1" {{ 'checked' if edit.enabled }}> aktiv</label></div>
 {% if nets %}<div style="margin-top:12px"><label>Gilt für die Netze <span class="mut f-fw">(keins ausgewählt = alle Netze, die die Firewall kennt)</span></label>
-<table class="netsel" style="margin-top:4px"><tr><th style="width:30px"><input type="checkbox" class="nall" title="alle an/aus" onclick="this.closest('table').querySelectorAll('input[name=nets]').forEach(c=>c.checked=this.checked)"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th></tr>{% for x in nets %}<tr onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer"><td><input type="checkbox" name="nets" value="{{ x.id }}" onchange="var t=this.closest('table'),a=t.querySelectorAll('input[name=nets]');t.querySelector('.nall').checked=[...a].every(c=>c.checked)" {{ 'checked' if x.id in (edit.nets or []) }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td></tr>{% endfor %}</table><script>document.currentScript.previousElementSibling.querySelector('.nall').checked=[...document.currentScript.previousElementSibling.querySelectorAll('input[name=nets]')].every(c=>c.checked)</script></div>{% else %}<div class="f-ad flash plan" style="margin-top:12px">Im Netzplan gibt es noch keine Netze – das Active Directory braucht aber die Netze, für die es gilt. Zuerst im <a href="/netzplan">Netzplan</a> Netze anlegen oder von den DHCP-Quellen übernehmen.</div>{% endif %}
+<div style="margin-top:4px"><select class="nsf" style="width:auto" title="nur Netze dieser Quelle zeigen – ausgeblendete Haken bleiben erhalten" onchange="var v=this.value;this.parentNode.nextElementSibling.querySelectorAll('tr[data-src]').forEach(r=>r.style.display=(!v||r.dataset.src.split(\'|\').includes(v))?'':'none')"><option value="">alle Quellen</option>{% for q in nets|map(attribute="srcs")|sum(start=[])|unique|sort %}<option>{{ q }}</option>{% endfor %}{% if nets|rejectattr("srcs")|list %}<option value="-">ohne Quelle</option>{% endif %}</select></div><table class="netsel" style="margin-top:4px"><tr><th style="width:30px"><input type="checkbox" class="nall" title="alle gezeigten an/aus" onclick="this.closest('table').querySelectorAll('input[name=nets]').forEach(c=>{if(c.closest('tr').style.display!='none')c.checked=this.checked})"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th><th>Quelle</th><th>Standort</th></tr>{% for x in nets %}<tr data-src="{{ x.srcs|join('|') or '-' }}" onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer"><td><input type="checkbox" name="nets" value="{{ x.id }}" onchange="var t=this.closest('table'),a=t.querySelectorAll('input[name=nets]');t.querySelector('.nall').checked=[...a].every(c=>c.checked)" {{ 'checked' if x.id in (edit.nets or []) }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td><td class="small mut">{{ x.srcs|join(', ') or '–' }}</td><td class="small mut">{{ x.location or '–' }}</td></tr>{% endfor %}</table><script>document.currentScript.previousElementSibling.querySelector('.nall').checked=[...document.currentScript.previousElementSibling.querySelectorAll('input[name=nets]')].every(c=>c.checked)</script></div>{% else %}<div class="f-ad flash plan" style="margin-top:12px">Im Netzplan gibt es noch keine Netze – das Active Directory braucht aber die Netze, für die es gilt. Zuerst im <a href="/netzplan">Netzplan</a> Netze anlegen oder von den DHCP-Quellen übernehmen.</div>{% endif %}
 <div class="hint" id="hint"></div>
 <div id="adres" class="small" style="margin-top:8px"></div>
 <p><button class="acc" name="act" value="save">Speichern &amp; abfragen</button> <button type="button" class="f-ad" onclick="adTest(this)">&#128268; Verbindung &amp; Konto testen</button> <a class="btn" href="/netzplan/dns-quellen">Abbrechen</a>
@@ -6776,7 +6794,7 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 <label class="plain f-https"><input type="checkbox" name="https" value="1" {{ 'checked' if edit.https }}> HTTPS</label>
 <label class="plain"><input type="checkbox" name="enabled" value="1" {{ 'checked' if edit.enabled }}> aktiv</label></div>
 {% if nets %}<div style="margin-top:12px"><label>Gilt für die Netze <span class="mut">(keins ausgewählt = alle Netze, die die Quelle kennt)</span></label>
-<table class="netsel" style="margin-top:4px"><tr><th style="width:30px"><input type="checkbox" class="nall" title="alle an/aus" onclick="this.closest('table').querySelectorAll('input[name=nets]').forEach(c=>c.checked=this.checked)"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th></tr>{% for x in nets %}<tr onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer"><td><input type="checkbox" name="nets" value="{{ x.id }}" onchange="var t=this.closest('table'),a=t.querySelectorAll('input[name=nets]');t.querySelector('.nall').checked=[...a].every(c=>c.checked)" {{ 'checked' if x.id in (edit.nets or []) }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td></tr>{% endfor %}</table><script>document.currentScript.previousElementSibling.querySelector('.nall').checked=[...document.currentScript.previousElementSibling.querySelectorAll('input[name=nets]')].every(c=>c.checked)</script></div>{% endif %}
+<div style="margin-top:4px"><select class="nsf" style="width:auto" title="nur Netze dieser Quelle zeigen – ausgeblendete Haken bleiben erhalten" onchange="var v=this.value;this.parentNode.nextElementSibling.querySelectorAll('tr[data-src]').forEach(r=>r.style.display=(!v||r.dataset.src.split(\'|\').includes(v))?'':'none')"><option value="">alle Quellen</option>{% for q in nets|map(attribute="srcs")|sum(start=[])|unique|sort %}<option>{{ q }}</option>{% endfor %}{% if nets|rejectattr("srcs")|list %}<option value="-">ohne Quelle</option>{% endif %}</select></div><table class="netsel" style="margin-top:4px"><tr><th style="width:30px"><input type="checkbox" class="nall" title="alle gezeigten an/aus" onclick="this.closest('table').querySelectorAll('input[name=nets]').forEach(c=>{if(c.closest('tr').style.display!='none')c.checked=this.checked})"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th><th>Quelle</th><th>Standort</th></tr>{% for x in nets %}<tr data-src="{{ x.srcs|join('|') or '-' }}" onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer"><td><input type="checkbox" name="nets" value="{{ x.id }}" onchange="var t=this.closest('table'),a=t.querySelectorAll('input[name=nets]');t.querySelector('.nall').checked=[...a].every(c=>c.checked)" {{ 'checked' if x.id in (edit.nets or []) }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td><td class="small mut">{{ x.srcs|join(', ') or '–' }}</td><td class="small mut">{{ x.location or '–' }}</td></tr>{% endfor %}</table><script>document.currentScript.previousElementSibling.querySelector('.nall').checked=[...document.currentScript.previousElementSibling.querySelectorAll('input[name=nets]')].every(c=>c.checked)</script></div>{% endif %}
 <div class="hint" id="hint"></div>
 <p><button class="acc" name="act" value="save">Speichern</button> <button name="act" value="test">&#128268; Speichern &amp; Verbindung testen</button> <a class="btn" href="/netzplan/dhcp">Abbrechen</a>
 {% if edit.id %}<button class="danger" name="act" value="delete" formnovalidate onclick="return confirm('DHCP-Quelle löschen?')">Löschen</button>{% endif %}</p></form>
@@ -6860,6 +6878,8 @@ tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel 
 .lg span{display:inline-block;padding:1px 8px;border-radius:4px;margin-right:4px;font-size:12px}.lg span[data-k]{cursor:pointer;border:1px solid transparent;user-select:none}.lg span[data-k]:hover{border-color:var(--mut)}.lg.on span[data-k]{opacity:.4}.lg.on span[data-k].act{opacity:1;border-color:var(--acc)}
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
+/* eine feste Breite für die ganze Seite – bei jedem Netz und Standort gleich, zentriert */
+body main{max-width:2400px}table.ipt{width:100%}table.ipt th{white-space:nowrap}table.ipt td.pcell{min-width:220px}table.ipt td.note{white-space:normal;max-width:260px}
 </style>{% endblock %}{% block body %}
 <h1>IP-Netzplan</h1>
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
@@ -6905,10 +6925,10 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 {% for t in table %}{% for e in t.entries %}<tr {% if loop.first %}id="ip-{{ t.ip }}"{% endif %} class="k-{{ e.kind }}{{ ' conf' if e.conflict }}{{ ' mdup' if e.macdup }}{{ ' tgt' if e.src == 'ziel' }}{{ ' sel' if t.ip == sel_ip }}" data-e='{{ e|tojson }}' onclick="entDlg(this)">
 <td class="mut small nw"><span class="hg"></span>{{ t.n }}</td><td style="padding:3px 0">{% if t.online is not none %}<span class="{{ 'on' if t.online else 'off' }}" title="{{ 'online' if t.online else 'nicht erreicht' }} beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}{% if t.label %} <span class="small mut">{{ t.label }}</span>{% endif %}</td>
 <td>{% if e.src == 'ziel' %}<span class="mut">&#8594; geplant:</span> {% endif %}{{ e.name }}{% if e.conflict %} <span class="tag sec" title="Diese IP ist mehrfach vergeben">Konflikt</span>{% endif %}</td>
-<td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation()" title="Diese MAC steht auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Ein Gerät, das zwischen Netzen wechselt (z. B. USB-LAN-Adapter), darf das; sonst einen der Einträge korrigieren.">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
+<td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation()" title="Diese MAC steht im selben Netz auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Einen der Einträge korrigieren. (Dieselbe MAC in verschiedenen Netzen, z. B. USB-LAN-Adapter an mehreren Standorten, gilt nicht als doppelt.)">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
 <td>{% if e.fqdns %}<details class="fq" onclick="event.stopPropagation()"><summary title="{{ e.fqdns|length + 1 }} DNS-Namen – klicken zum Aufklappen">{{ e.dns }} <span class="tag">+{{ e.fqdns|length }}</span></summary>{% for x in e.fqdns %}<div>{{ x }}</div>{% endfor %}</details>{% else %}{{ e.dns }}{% endif %}</td><td>{% set doms = ([e.domain] if e.domain else []) + ((([e.dns] if e.dns else []) + (e.fqdns or []))|map('domain_of')|reject('equalto', '')|list) %}{% if doms %}{% for x in doms|unique %}<div>{{ x }}</div>{% endfor %}{% elif n and n.domain %}<span class="mut">{{ n.domain }}</span>{% endif %}</td><td>{{ e.func }}</td>
-<td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td{% if loop.first %} class="pcell" data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
-<td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}</td><td class="small nw">{{ e.note }}</td>
+<td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td class="pcell"{% if loop.first %} data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
+<td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}</td><td class="small note">{{ e.note }}</td>
 <td class="nw">{% if loop.first and e.src != 'ziel' %}<button type="button" class="small pscan" onclick="event.stopPropagation();portScan('{{ t.ip }}',this)" title="Ports dieses Geräts scannen (1000 häufigste)">Ports scannen</button> {% endif %}{% if e.kind == 'geplant' and e.new_ip and e.src != 'ziel' %}<form class="inl" method="post" action="/netzplan/uebernehmen" onclick="event.stopPropagation()" onsubmit="return confirm('{{ e.name }}: {{ e.ip }} → {{ e.new_ip }} jetzt übernehmen?{{ ' Die Adresse der Maschine wird mit geändert.' if e.host }}')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{ e.id }}"><button class="small">Übernehmen</button></form>{% endif %}</td></tr>
 {% else %}<tr {% if t.ip %}id="ip-{{ t.ip }}"{% endif %} class="free {{ t.cls }}{{ ' sel' if t.ip == sel_ip }}" data-ip="{{ t.ip }}" onclick="entDlg(this)"><td class="mut small">{{ t.n }}</td><td style="padding:3px 0">{% if t.online %}<span class="on" title="online beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}</td><td colspan="6" class="mut small">{{ t.label or 'frei' }}{% if t.online %} <span class="st-warn">– antwortet, aber kein Eintrag</span>{% endif %}</td><td class="small nw mut">{{ ((sc or {}).get("os") or {}).get(t.ip, "") if t.online }}</td><td>{{ portcell(t.ip) }}</td><td colspan="3"></td></tr>{% endfor %}
 {% endfor %}</table>
