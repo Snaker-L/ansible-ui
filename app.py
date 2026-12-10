@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.1"
+__version__ = "1.4.3"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -5639,7 +5639,7 @@ def sophos_msg(why):
 
 
 # ---- Sophos: dynamische Leases per SSH (Schluessel nur fuer die Sophos, Konto admin; liest nur Dateien)
-SOPHOS_KEY = "ssh/sophos_ed25519"
+SOPHOS_KEY = "ssh/sophos_rsa"  # SFOS nimmt keine ED25519-Schlüssel an
 SOPHOS_SSH_MENU = ("Verwaltung → Gerätezugriff (Administration → Device access): „Authentifizierung mit öffentlichem Schlüssel "
                    "für admin“ (Public key authentication for admin) → Schlüssel hinzufügen")
 
@@ -5660,7 +5660,7 @@ def sophos_pubkey():
     k = p(SOPHOS_KEY)
     if not os.path.exists(k):
         os.makedirs(p("ssh"), mode=0o700, exist_ok=True)
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ansible-ui-sophos", "-f", k], check=True,
+        subprocess.run(["ssh-keygen", "-q", "-t", "rsa", "-b", "4096", "-N", "", "-C", "ansible-ui-sophos", "-f", k], check=True,
                        capture_output=True)
         os.chmod(k, 0o600)
     with open(k + ".pub") as f:
@@ -7256,7 +7256,7 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 <div class="small">SSH auf der Sophos geht nur mit dem Konto <b>admin</b>. Darum <b>kein Passwort</b>, sondern ein eigener Schlüssel, der nur vom Ansible-UI-Server aus benutzt werden darf:</div>
 <ol class="small" style="margin:6px 0 8px 18px;padding:0">
 <li>Auf der Sophos unter <b>Verwaltung → Gerätezugriff</b> (Administration → Device access) „<b>Authentifizierung mit öffentlichem Schlüssel für admin</b>“ (Public key authentication for admin) aktivieren und diesen Schlüssel hinzufügen:
-<div style="display:flex;gap:6px;margin:4px 0"><input class="mono" readonly value="{{ sophos_key }}" style="flex:1;font-size:12px" onclick="this.select()"><button type="button" onclick="navigator.clipboard.writeText(this.previousElementSibling.value);this.textContent='kopiert'">Kopieren</button></div></li>
+<div style="display:flex;gap:6px;margin:4px 0"><input class="mono" readonly value="{{ sophos_key }}" style="flex:1;font-size:12px" onclick="this.select()"><button type="button" onclick="var i=this.previousElementSibling,b=this,ok=function(){b.textContent='Kopiert ✓';setTimeout(function(){b.textContent='Kopieren'},1500)},old=function(){i.focus();i.select();try{document.execCommand('copy');ok()}catch(e){b.textContent='Strg+C drücken'}};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(i.value).then(ok,old)}else{old()}">Kopieren</button></div></li>
 <li>SSH in der Tabelle der Zonen <b>nicht</b> für ganze Zonen freigeben, sondern unten unter „<b>Ausnahmeliste für lokale Dienste</b>“ (Local service ACL exception) eine Regel anlegen: Dienst SSH, Quelle = nur die IP von Ansible-UI{% if my_ip %} (<span class="mono">{{ my_ip }}</span>){% endif %}, Aktion Akzeptieren.</li>
 <li>Speichern &amp; Verbindung testen.</li></ol>
 <div style="max-width:160px"><label>SSH-Port</label><input name="ssh_port" type="number" value="{{ edit.ssh_port or 22 }}"></div></div></div>
