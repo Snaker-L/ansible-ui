@@ -111,6 +111,11 @@ Für Benutzer setzt der Admin die 2FA unter *Benutzer → Bearbeiten* zurück.
 ### Netzwerkscan
 
 *Maschinen → Netzwerk scannen*. Der Scan läuft aus dem Container heraus. Im normalen Docker-Netz (Bridge) werden
+
+**DHCP mithören:** Geräte senden bei der Adress-Anfrage ihren Namen (DHCP-Option 12) als Rundruf ins Netz.
+Ansible-UI hört auf UDP-Port 67 nur zu (sendet nichts) und trägt die Namen bei Geräten ohne Namen im Netzplan ein
+(Kennzeichen 👂), Android/Windows auch als Betriebssystem. Das klappt nur mit `--network host` (oder macvlan) und nur
+für das Netz, in dem der Container steckt. Status unter *Netzplan → DHCP-Quellen*.
 Geräte über offene Ports und Ping gefunden; MAC-Adressen sieht der Container nur mit `--network host`.
 
 Im Netzplan (*Netz / Port scannen*) werden zuerst die erreichbaren Geräte gesucht (Ping, typische Ports), danach

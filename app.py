@@ -40,7 +40,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.2.4"
+__version__ = "1.3.0"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -4186,6 +4186,113 @@ def domain_of(fq):
     return fq.split(".", 1)[1] if fq.count(".") >= 2 else ""
 
 
+# ---- DHCP mithoeren: Geraete senden bei der Adress-Anfrage ihren Namen (Option 12) als Rundruf ins Netz.
+# Ansible-UI hoert nur zu (sendet nichts) und merkt sich MAC -> Name / Hersteller-Kennung (Option 60).
+DHCP_SNIFF = {"state": "aus", "error": "", "since": "", "count": 0, "last": ""}
+DHCP_SEEN = None
+DHCP_SEEN_LOCK = threading.Lock()
+
+
+def dhcp_seen():
+    global DHCP_SEEN
+    with DHCP_SEEN_LOCK:
+        if DHCP_SEEN is None:
+            DHCP_SEEN = load("dhcpseen.json", {})
+        return DHCP_SEEN
+
+
+def dhcp_parse(pkt):
+    """BOOTP/DHCP-Anfrage eines Geraets zerlegen: {mac, name, vendor, ip} oder None."""
+    if len(pkt) < 240 or pkt[0] != 1 or pkt[2] != 6 or pkt[236:240] != b"\x63\x82\x53\x63":
+        return None
+    opts, i = {}, 240
+    while i < len(pkt):
+        o = pkt[i]
+        if o == 255:
+            break
+        if o == 0:
+            i += 1
+            continue
+        if i + 1 >= len(pkt):
+            break
+        ln = pkt[i + 1]
+        opts.setdefault(o, pkt[i + 2:i + 2 + ln])
+        i += 2 + ln
+
+    def txt(b):
+        return re.sub(r"[^\w .\-+()]", "", b.decode("utf-8", "replace")).strip()[:63]
+    name = txt(opts.get(12, b""))
+    fq = opts.get(81, b"")
+    if not name and len(fq) > 3:  # Client-FQDN: ASCII oder (Flag E) DNS-Labels
+        raw, labels, j = fq[3:], [], 0
+        if fq[0] & 4:
+            while j < len(raw) and raw[j]:
+                labels.append(raw[j + 1:j + 1 + raw[j]].decode("utf-8", "replace"))
+                j += 1 + raw[j]
+            raw = ".".join(labels).encode()
+        name = txt(raw).split(".")[0]
+    ip = opts.get(50, b"")
+    ip = socket.inet_ntoa(ip) if len(ip) == 4 else (socket.inet_ntoa(pkt[12:16]) if pkt[12:16] != b"\0\0\0\0" else "")
+    return {"mac": ":".join("%02X" % b for b in pkt[28:34]), "name": name, "vendor": txt(opts.get(60, b"")), "ip": ip}
+
+
+def dhcp_vendor_os(v):
+    """Hersteller-Kennung (DHCP-Option 60) -> Betriebssystem, soweit eindeutig."""
+    v = (v or "").lower()
+    m = re.match(r"android-dhcp-(\d+)", v)
+    if m:
+        return "Android " + m.group(1)
+    if v.startswith("android"):
+        return "Android"
+    if v.startswith("msft"):
+        return "Windows"
+    if v.startswith("dhcpcd") or v.startswith("udhcp"):
+        return "Linux"
+    return ""
+
+
+def dhcp_sniff_loop():
+    try:
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sk.bind(("0.0.0.0", 67))
+        sk.settimeout(60)
+    except OSError as e:
+        DHCP_SNIFF.update(state="fehler", error=f"Port 67 (DHCP) nicht nutzbar: {e}")
+        return
+    DHCP_SNIFF.update(state="an", since=now())
+    seen, last_save, dirty = dhcp_seen(), time.time(), False
+    while True:
+        try:
+            pkt = sk.recvfrom(4096)[0]
+        except socket.timeout:
+            pkt = None
+        except OSError:
+            time.sleep(5)
+            continue
+        x = dhcp_parse(pkt) if pkt else None
+        if x and (x["name"] or x["vendor"]):
+            with DHCP_SEEN_LOCK:
+                old = seen.get(x["mac"], {})
+                new = {"name": x["name"] or old.get("name", ""), "vendor": x["vendor"] or old.get("vendor", ""),
+                       "ip": x["ip"] or old.get("ip", ""), "seen": now()}
+                changed = any(new[k] != old.get(k) for k in ("name", "vendor", "ip"))
+                seen[x["mac"]] = new
+            DHCP_SNIFF["count"] += 1
+            DHCP_SNIFF["last"] = f"{new['name'] or x['mac']} ({new['seen'][11:16]})"
+            dirty = True
+            if changed:
+                last_save = 0
+        if dirty and time.time() - last_save > 600:
+            with DHCP_SEEN_LOCK:
+                snap = dict(seen)
+            save("dhcpseen.json", snap)
+            last_save, dirty = time.time(), False
+
+
 def plan_rows():
     """Alle Eintraege: eigene + automatisch aus den Maschinen, dazu Zielzeilen geplanter Aenderungen und Warnungen."""
     d = ipplan()
@@ -4209,6 +4316,13 @@ def plan_rows():
             if (h["name"], a) not in linked:
                 rows.append({"id": "", "ip": a, "name": display_name(h), "mac": macs.get(a, ""), "mac_auto": bool(macs.get(a)),
                              "kind": "fest", "host": h["name"], "hdisp": display_name(h), "src": "maschine"})
+    seen = dhcp_seen()
+    for r in rows:  # vom Geraet bei der DHCP-Anfrage gesendet (mitgehoert)
+        x = seen.get((r.get("mac") or "").upper())
+        if x and r.get("kind") != "alt":
+            if not r.get("name") and x.get("name"):
+                r["name"], r["name_dhcp"] = x["name"], x["seen"]
+            r["dhcp_os"] = dhcp_vendor_os(x.get("vendor"))
     for r in list(rows):
         if r.get("kind") == "geplant" and valid_ip(r.get("new_ip")):
             rows.append(dict(r, ip=r["new_ip"], src="ziel", from_ip=r["ip"]))
@@ -5833,7 +5947,7 @@ def dhcp_sources():
             ({"type": request.args.get("typ") if request.args.get("typ") in DHCP_TYPES else "sophos", "enabled": True, "https": True} if eid else None)
     hide = lambda x: {k: v for k, v in x.items() if k != "password"} | {"has_pw": bool(x.get("password"))}  # noqa: E731
     return render_template("dhcp.html", srcs=[hide(x) for x in dhcp_data()["sources"]], edit=hide(edit) if edit else None,
-                           test=test, types=DHCP_TYPES, hints=DHCP_HINTS, running=DHCP_STATE.get("running"),
+                           test=test, types=DHCP_TYPES, hints=DHCP_HINTS, running=DHCP_STATE.get("running"), sniff=DHCP_SNIFF, sniff_n=len(dhcp_seen()),
                            nets=nets_with_sources(),
                            hostlist=sorted(hosts(), key=lambda h: display_name(h).lower()),
                            report=DHCP_STATE.get("report"), dhcp_last=load("ipplan.json", {}).get("dhcp_last"))
@@ -6774,6 +6888,9 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 <div class="bar"><a class="btn" href="/netzplan">&#8592; Netzplan</a><a class="btn acc" href="/netzplan/dhcp?edit=neu">+ DHCP-Quelle</a>
 <form class="inl" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="act" value="sync"><button {{ 'disabled' if running or not srcs }}>{% if running %}<span class="spin">&#10227;</span> Abgleich läuft …{% else %}&#8635; Jetzt abgleichen{% endif %}</button></form>
 <span class="mut small">{% if dhcp_last %}letzter Abgleich {{ dhcp_last }} · {% endif %}läuft auch bei jedem Netz-Scan automatisch mit</span></div>
+<div class="card small" style="margin-bottom:12px">&#128066; <b>DHCP mithören</b> – Geräte senden bei der Adress-Anfrage ihren Namen als Rundruf ins Netz; Ansible-UI hört nur zu und trägt die Namen bei dynamischen Geräten ein (&#128066; in der Spalte Hostname).
+{% if sniff.state == 'an' %}<span class="st-ok">läuft seit {{ sniff.since }}</span> · {{ sniff_n }} Geräte bekannt{% if sniff.count %} · {{ sniff.count }} Anfragen gehört, zuletzt {{ sniff.last }}{% else %}<div class="mut">Seit dem Start noch nichts gehört. Neue Namen kommen, wenn sich ein Gerät neu verbindet (WLAN, Neustart). Kommt dauerhaft nichts an: Der Container muss direkt im Netz hängen (<code>network_mode: host</code> oder macvlan) – hinter dem Docker-NAT oder unter Docker Desktop kommen keine Rundrufe an. Gehört wird nur das Netz, in dem der Container steckt.</div>{% endif %}
+{% elif sniff.state == 'fehler' %}<span class="st-err">{{ sniff.error }}</span>{% else %}<span class="mut">aus</span>{% endif %}</div>
 {% if srcs %}<table><tr><th>Name</th><th>Typ</th><th>Ziel</th><th>Letzter Abgleich</th><th></th></tr>
 {% for x in srcs %}<tr{% if not x.enabled %} class="off"{% endif %}><td><b>{{ x.name }}</b><div class="small mut">für: {% if x.nets %}{{ x.nets|map('net_label')|join(', ') }}{% else %}alle Netze{% endif %}</div></td><td class="small">{{ types[x.type] }}</td><td class="mono small">{{ x.machine if x.type == 'machine' else x.host ~ ((':' ~ x.port) if x.port else '') }}</td>
 <td class="small">{% set l = x.last %}{% if not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span> · {{ l.pools }} Pool(s), {{ l.static }} Reservierung(en), {{ l.dynamic }} dynamisch{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
@@ -6874,7 +6991,7 @@ tr.k-alt td{background:#3d1616;text-decoration:line-through;opacity:.7}tr.k-dyna
 .on{color:var(--ok)}.off{color:#56606f}.ni label i{font-style:normal;font-size:11px}
 .ask{margin-top:12px;border:1px solid var(--warn);border-radius:8px;padding:10px 12px;background:#2a2513}.ask .opt{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px}.ask .opt{padding:10px 12px}.ask .opt .small{margin:4px 0 0;line-height:1.4}.ask .opt .btn{display:inline-block;margin-top:12px}.ask .opt form{margin-top:12px}tr.tgt td{background:#2c2812;font-style:italic}
 tr.free.dhcp td{background:#33231b}tr.free.net td,tr.free.bc td,tr.free.gw td{background:#1f2633}
-tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel td{outline:2px solid var(--acc)}
+tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel td{outline:2px solid var(--acc)}tr.flash td{animation:fl 1.6s ease-out}@keyframes fl{0%,30%{background:#7a5a12}}
 .lg span{display:inline-block;padding:1px 8px;border-radius:4px;margin-right:4px;font-size:12px}.lg span[data-k]{cursor:pointer;border:1px solid transparent;user-select:none}.lg span[data-k]:hover{border-color:var(--mut)}.lg.on span[data-k]{opacity:.4}.lg.on span[data-k].act{opacity:1;border-color:var(--acc)}
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
@@ -6924,10 +7041,10 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 {% macro portcell(ip) %}{% set ps = ((sc or {}).get("ports") or {}).get(ip) or [] %}{% if sc and (ip in (sc.ping or []) or (sc.ping is not defined and ip in (sc.ips or []) and not ps)) %}<span class="tag pt" title="antwortet auf Ping (ICMP) beim letzten Scan">ICMP</span>{% endif %}{% set sv = ((sc or {}).get("svc") or {}).get(ip) or {} %}{% for pn in ps|sort %}<span class="tag pt" title="Port {{ pn }} offen beim letzten Scan">{{ ports.get(pn) or sv.get(pn|string) or '' }} <span class="mut">{{ pn }}</span></span>{% endfor %}{% endmacro %}<table class="ipt"><tr><th>#</th><th style="width:14px;padding:0"></th><th>IP</th><th>Hostname</th><th>MAC</th><th>DNS-Name</th><th>Domain</th><th>Funktion</th><th>Typ</th><th>Betriebssystem</th><th>Ports &amp; Dienste</th><th>Maschine</th><th>Notiz</th><th></th></tr>
 {% for t in table %}{% for e in t.entries %}<tr {% if loop.first %}id="ip-{{ t.ip }}"{% endif %} class="k-{{ e.kind }}{{ ' conf' if e.conflict }}{{ ' mdup' if e.macdup }}{{ ' tgt' if e.src == 'ziel' }}{{ ' sel' if t.ip == sel_ip }}" data-e='{{ e|tojson }}' onclick="entDlg(this)">
 <td class="mut small nw"><span class="hg"></span>{{ t.n }}</td><td style="padding:3px 0">{% if t.online is not none %}<span class="{{ 'on' if t.online else 'off' }}" title="{{ 'online' if t.online else 'nicht erreicht' }} beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}{% if t.label %} <span class="small mut">{{ t.label }}</span>{% endif %}</td>
-<td>{% if e.src == 'ziel' %}<span class="mut">&#8594; geplant:</span> {% endif %}{{ e.name }}{% if e.conflict %} <span class="tag sec" title="Diese IP ist mehrfach vergeben">Konflikt</span>{% endif %}</td>
-<td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation()" title="Diese MAC steht im selben Netz auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Einen der Einträge korrigieren. (Dieselbe MAC in verschiedenen Netzen, z. B. USB-LAN-Adapter an mehreren Standorten, gilt nicht als doppelt.)">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
+<td>{% if e.src == 'ziel' %}<span class="mut">&#8594; geplant:</span> {% endif %}{% if e.name_dhcp %}<span title="vom Gerät selbst bei der DHCP-Anfrage gesendet (mitgehört, zuletzt {{ e.name_dhcp }}) – zum dauerhaften Übernehmen den Eintrag öffnen und speichern">{{ e.name }} <span class="mut small">&#128066;</span></span>{% else %}{{ e.name }}{% endif %}{% if e.conflict %} <span class="tag sec" title="Diese IP ist mehrfach vergeben">Konflikt</span>{% endif %}</td>
+<td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation();return dupGo('{{ e.macdup[0].ip }}')" title="Diese MAC steht im selben Netz auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Einen der Einträge korrigieren. (Dieselbe MAC in verschiedenen Netzen, z. B. USB-LAN-Adapter an mehreren Standorten, gilt nicht als doppelt.)">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
 <td>{% if e.fqdns %}<details class="fq" onclick="event.stopPropagation()"><summary title="{{ e.fqdns|length + 1 }} DNS-Namen – klicken zum Aufklappen">{{ e.dns }} <span class="tag">+{{ e.fqdns|length }}</span></summary>{% for x in e.fqdns %}<div>{{ x }}</div>{% endfor %}</details>{% else %}{{ e.dns }}{% endif %}</td><td>{% set doms = ([e.domain] if e.domain else []) + ((([e.dns] if e.dns else []) + (e.fqdns or []))|map('domain_of')|reject('equalto', '')|list) %}{% if doms %}{% for x in doms|unique %}<div>{{ x }}</div>{% endfor %}{% elif n and n.domain %}<span class="mut">{{ n.domain }}</span>{% endif %}</td><td>{{ e.func }}</td>
-<td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td class="pcell"{% if loop.first %} data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
+<td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif e.dhcp_os %}<span title="aus der Hersteller-Kennung der DHCP-Anfrage (mitgehört)">{{ e.dhcp_os }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td class="pcell"{% if loop.first %} data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
 <td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}</td><td class="small note" title="{{ e.note }}">{{ e.note }}</td>
 <td class="nw">{% if loop.first and e.src != 'ziel' %}<button type="button" class="small pscan" onclick="event.stopPropagation();portScan('{{ t.ip }}',this)" title="Ports dieses Geräts scannen (1000 häufigste)">Ports scannen</button> {% endif %}{% if e.kind == 'geplant' and e.new_ip and e.src != 'ziel' %}<form class="inl" method="post" action="/netzplan/uebernehmen" onclick="event.stopPropagation()" onsubmit="return confirm('{{ e.name }}: {{ e.ip }} → {{ e.new_ip }} jetzt übernehmen?{{ ' Die Adresse der Maschine wird mit geändert.' if e.host }}')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{ e.id }}"><button class="small">Übernehmen</button></form>{% endif %}</td></tr>
 {% else %}<tr {% if t.ip %}id="ip-{{ t.ip }}"{% endif %} class="free {{ t.cls }}{{ ' sel' if t.ip == sel_ip }}" data-ip="{{ t.ip }}" onclick="entDlg(this)"><td class="mut small">{{ t.n }}</td><td style="padding:3px 0">{% if t.online %}<span class="on" title="online beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}</td><td colspan="6" class="mut small">{{ t.label or 'frei' }}{% if t.online %} <span class="st-warn">– antwortet, aber kein Eintrag</span>{% endif %}</td><td class="small nw mut">{{ ((sc or {}).get("os") or {}).get(t.ip, "") if t.online }}</td><td>{{ portcell(t.ip) }}</td><td colspan="3"></td></tr>{% endfor %}
@@ -7009,7 +7126,15 @@ function flt(){var q=document.getElementById('q').value.toLowerCase(),m=document
   warn=tr.classList.contains('conf')||tr.classList.contains('mdup')||tr.classList.contains('k-reserviert')||tr.classList.contains('k-geplant')||tr.classList.contains('tgt')||tr.classList.contains('k-unklar');
   var ok=(!q||tr.textContent.toLowerCase().indexOf(q)>=0)&&(m=='alle'||(m=='frei'&&free)||(m=='belegt'&&!free)||(m=='warn'&&warn))&&
    (!lgs.length||lgs.some(function(x){return (x.dataset.free?free:!free)&&x.dataset.k.split(' ').some(function(c){return tr.classList.contains(c)})}));
-  tr.style.display=ok?'':'none'})}
+  tr.style.display=ok?'':'none'});
+ var sel=document.querySelector('table.ipt tr.sel');if(sel)sel.style.display='';
+ try{sessionStorage.setItem('npflt',JSON.stringify({q:document.getElementById('q').value,m:m,k:lgs.map(function(x){return x.dataset.k})}))}catch(e){}}
+function dupGo(ip){var r=document.getElementById('ip-'+ip);if(!r)return true;
+ document.querySelectorAll('table.ipt tr.sel').forEach(function(x){x.classList.remove('sel')});r.classList.add('sel');r.style.display='';
+ r.classList.remove('flash');void r.offsetWidth;r.classList.add('flash');r.scrollIntoView({block:'center',behavior:'smooth'});return false}
+(function(){try{var f=JSON.parse(sessionStorage.getItem('npflt')||'null');if(!f)return;
+ document.getElementById('q').value=f.q||'';if(f.m)document.getElementById('fm').value=f.m;
+ document.querySelectorAll('.lg span[data-k]').forEach(function(x){if((f.k||[]).indexOf(x.dataset.k)>=0){x.classList.add('act');x.parentNode.classList.add('on')}});flt()}catch(e){}})();
 var s=document.querySelector('tr.sel');if(s)s.scrollIntoView({block:'center'});
 (function(){var t=document.querySelector('table.ipt');if(!t)return;
  var head=t.rows[0],body=head.parentNode,orig=[].slice.call(t.rows,1),cur=-1,dir=1;
@@ -7096,6 +7221,7 @@ if SERVER:
 if SERVER:
     threading.Thread(target=nightly_loop, daemon=True).start()
     threading.Thread(target=schedule_loop, daemon=True).start()
+    threading.Thread(target=dhcp_sniff_loop, daemon=True).start()
 
 
 if __name__ == "__main__":
