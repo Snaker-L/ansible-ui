@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.3"
+__version__ = "1.4.7"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -3000,6 +3000,9 @@ def scan_suggest():
     return [str(x) for x in out]
 
 
+SCAN_PART, SCAN_MAX = 4096, 65536  # gescannt wird in Teilen zu SCAN_PART Adressen
+
+
 def parse_targets(raw):
     """'192.168.0.0/24, 10.0.0.5, 10.0.0.10-10.0.0.50' (oder '10.0.0.10-50') -> (IP-Liste, Fehler)."""
     ips = []
@@ -3012,21 +3015,21 @@ def parse_targets(raw):
                 if "." not in b:
                     b = a.rsplit(".", 1)[0] + "." + b
                 lo, hi = int(ipaddress.IPv4Address(a)), int(ipaddress.IPv4Address(b))
-                if hi < lo or hi - lo > 4096:
+                if hi < lo or hi - lo >= SCAN_MAX:
                     raise ValueError
                 ips += [str(ipaddress.IPv4Address(i)) for i in range(lo, hi + 1)]
             else:
                 net = ipaddress.IPv4Network(t if "/" in t else t + "/32", strict=False)
-                if net.num_addresses > 4096:
-                    return [], f"{t} ist zu groß – höchstens 4096 Adressen (z. B. /20)."
+                if net.num_addresses > SCAN_MAX:
+                    return [], f"{t} ist zu groß – höchstens {SCAN_MAX} Adressen (z. B. /16)."
                 ips += [str(x) for x in (net.hosts() if net.prefixlen < 31 else net)]
         except ValueError:
             return [], f"„{t}“ ist kein gültiges Netz oder Bereich (z. B. 192.168.0.0/24 oder 192.168.0.10-50)."
     ips = list(dict.fromkeys(ips))
     if not ips:
         return [], "Bitte ein Netz oder einen Bereich angeben."
-    if len(ips) > 4096:
-        return [], "Zu viele Adressen – höchstens 4096 pro Scan."
+    if len(ips) > SCAN_MAX:
+        return [], f"Zu viele Adressen ({len(ips)}) – höchstens {SCAN_MAX} pro Scan."
     return ips, None
 
 
@@ -3335,11 +3338,40 @@ def os_guess(ports, nb=None, ttl=None):
     return ""
 
 
+class _ScanPart(dict):
+    """Fortschritt eines Teil-Scans: schreibt in SCAN, mit „Teil k/n:“ vor der Phase."""
+
+    def __init__(self, base, pre):
+        super().__init__()
+        self.base, self.pre = base, pre
+
+    def update(self, *a, **kw):
+        kw = dict(*a, **kw)
+        if "phase" in kw:
+            kw["phase"] = self.pre + kw["phase"]
+        self.base.update(kw)
+
+    def __setitem__(self, k, v):
+        self.base[k] = self.pre + v if k == "phase" else v
+
+    def __getitem__(self, k):
+        return self.base[k]
+
+    def get(self, k, d=None):
+        return self.base.get(k, d)
+
+
 def scan_job(ips, label):
     SCAN.update(running=True, started=now(), finished="", targets=label, total=len(ips), done=0, hosts=[], tests={},
                 choice={}, sel=[], phase="Ports prüfen", error="")
     try:
-        SCAN.update(hosts=discover(ips, SCAN), finished=now())
+        parts = [ips[i:i + SCAN_PART] for i in range(0, len(ips), SCAN_PART)]
+        hosts = []
+        for k, part in enumerate(parts, 1):
+            st = SCAN if len(parts) == 1 else _ScanPart(SCAN, f"Teil {k}/{len(parts)}: ")
+            hosts += discover(part, st)
+            SCAN["hosts"] = list(hosts)
+        SCAN.update(hosts=hosts, finished=now())
     except Exception as ex:  # noqa: BLE001
         SCAN.update(finished=now(), error=str(ex))
     finally:
@@ -5803,17 +5835,19 @@ def dhcp_sophos(s):
             if valid_ip(le.findtext("IPAddress")):
                 leases.append(lease(le.findtext("IPAddress").strip(), le.findtext("MACAddress") or "", le.findtext("HostName") or "", "static"))
     note = "dynamische Leases liefert die Sophos-API nicht – die zeigt der Netzscan (oder „Leases per SSH lesen“ einschalten)"
+    ssh_ok = None
     if s.get("ssh"):
         try:
             have = {x["ip"] for x in leases}
             dyn = [x for x in sophos_ssh_leases(s) if x["ip"] not in have]
             leases += dyn
             note = f"{len(dyn)} dynamische Leases mit Gerätenamen per SSH gelesen"
+            ssh_ok = True
         except DhcpError as e:
-            note = f"SSH: {e}"
+            note, ssh_ok = f"SSH: {e}", False
         except Exception as e:  # noqa: BLE001
-            note = f"SSH: {e}"
-    return {"pools": pools, "leases": leases, "opts": opts, "note": note}
+            note, ssh_ok = f"SSH: {e}", False
+    return {"pools": pools, "leases": leases, "opts": opts, "note": note, "ssh_ok": ssh_ok}
 
 
 def dhcp_opnsense(s):
@@ -6097,6 +6131,8 @@ def dhcp_sync():
             r = got[s["id"]] = dhcp_fetch(s)
             last = {"time": now(), "ok": True, "pools": len(r["pools"]), "static": sum(x["kind"] == "static" for x in r["leases"]),
                     "dynamic": sum(x["kind"] == "dynamic" for x in r["leases"]), "msg": r.get("note", "")}
+            if r.get("ssh_ok") is not None:
+                last["ssh_ok"] = r["ssh_ok"]
         except DhcpError as ex:
             last = {"time": now(), "ok": False, "msg": str(ex)[:400]}
         except Exception as ex:  # noqa: BLE001
@@ -7082,7 +7118,7 @@ table.scan input,table.scan select{padding:4px 6px}tr.known td{opacity:.55}.tag.
 <div class="card"><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="act" value="scan">
 <label>Netze / Bereiche (mehrere mit Komma)</label><div style="display:flex;gap:8px"><input name="targets" id="tg" value="{{ st.targets or suggest|join(', ') }}" placeholder="z. B. 192.168.0.0/24, 10.0.0.10-50">
 <button class="acc" {{ 'disabled' if st.running }} style="white-space:nowrap">&#128269; Scan starten</button></div>
-<div class="hint">{% if suggest %}Vorschläge: {% for s in suggest %}<a href="#" onclick="tg.value='{{ s }}';return false">{{ s }}</a>{{ ', ' if not loop.last }}{% endfor %} · {% endif %}höchstens 4096 Adressen.
+<div class="hint">{% if suggest %}Vorschläge: {% for s in suggest %}<a href="#" onclick="tg.value='{{ s }}';return false">{{ s }}</a>{{ ', ' if not loop.last }}{% endfor %} · {% endif %}höchstens 65536 Adressen, größere Mengen werden automatisch in Teilen zu je 4096 gescannt.
 Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Geräte, die nichts davon beantworten (z. B. Firewall), erscheinen nicht.</div></form>
 <div id="prog" style="margin-top:8px">{% if st.running %}<span class="spin">&#10227;</span> <span id="pt">{{ st.phase }} {{ st.done }} / {{ st.total }}</span>
 {% elif st.finished %}<span class="mut">Letzter Scan {{ st.finished }} ({{ st.targets }}): <b>{{ rows|length }}</b> Geräte gefunden{% if st.error %} · <span class="st-err">Fehler: {{ st.error }}</span>{% endif %}</span>{% endif %}</div></div>
@@ -7187,7 +7223,7 @@ DNSSRC_T = """{% extends "base.html" %}{% block title %}DNS-Quellen{% endblock %
 {% if srcs %}<table><tr><th>Name</th><th>Typ</th><th>Ziel</th><th>Letzte Abfrage</th><th></th></tr>
 {% for x in srcs %}<tr{% if not x.enabled %} class="off"{% endif %}><td><b>{{ x.name }}</b><div class="small mut">für: {% if x.nets %}{{ x.nets|map('net_label')|join(', ') }}{% else %}alle Netze{% endif %}</div></td><td class="small">{{ types[x.type] }}</td>
 <td class="small">{% if x.type == 'ad' %}<span class="mono">{{ x.servers }}</span>{% if x.user %}<div class="mut">Konto {{ x.user }}</div>{% else %}<div class="mut">ohne Konto – nur Domain und DNS-Server</div>{% endif %}{% else %}{{ dhcpnames.get(x.dhcp) or '– DHCP-Quelle fehlt –' }}{% endif %}</td>
-<td class="small">{% set l = x.last %}{% if x.type == 'fw' %}<span class="mut">mit dem DHCP-Abgleich</span>{% set ds = dhcps|selectattr('id', 'equalto', x.dhcp)|first %}{% if ds and ds.type == 'sophos' and not ds.ssh %}<div class="st-warn" style="margin-top:4px">Die Sophos gibt die Gerätenamen nicht per DNS heraus. Für die Namen der dynamischen Geräte in der <a href="/netzplan/dhcp?edit={{ ds.id }}">DHCP-Quelle</a> „Leases per SSH lesen“ einschalten – mit eigenem SSH-Schlüssel, der nur vom Ansible-UI-Server aus erlaubt ist.</div>{% endif %}{% elif not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span>{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
+<td class="small">{% set l = x.last %}{% if x.type == 'fw' %}<span class="mut">mit dem DHCP-Abgleich</span>{% set ds = dhcps|selectattr('id', 'equalto', x.dhcp)|first %}{% if ds and ds.type == 'sophos' and not ds.ssh %}<div class="st-warn" style="margin-top:4px">Die Sophos gibt die Gerätenamen nicht per DNS heraus. Für die Namen der dynamischen Geräte in der <a href="/netzplan/dhcp?edit={{ ds.id }}">DHCP-Quelle</a> „Leases per SSH lesen“ einschalten – mit eigenem SSH-Schlüssel, der nur vom Ansible-UI-Server aus erlaubt ist.</div>{% elif ds and ds.type == 'sophos' %}{% set dl = ds.last %}<div style="margin-top:4px">{% if not dl or dl.ssh_ok is not defined %}<span class="mut">SSH-Schlüssel: noch nicht geprüft – in der <a href="/netzplan/dhcp?edit={{ ds.id }}">DHCP-Quelle</a> „Speichern &amp; Verbindung testen“</span>{% elif dl.ssh_ok %}<span class="st-ok">&#10004; SSH-Schlüssel funktioniert</span> <span class="mut">({{ dl.time }}: {{ dl.msg }})</span>{% else %}<span class="st-err">&#10007; SSH-Schlüssel: {{ dl.msg.replace('SSH: ', '', 1) }}</span> <span class="mut">({{ dl.time }}, <a href="/netzplan/dhcp?edit={{ ds.id }}">DHCP-Quelle</a>)</span>{% endif %}</div>{% endif %}{% elif not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span>{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
 <td><a class="btn" href="/netzplan/dns-quellen?edit={{ x.id }}">Bearbeiten</a></td></tr>{% endfor %}</table>
 {% elif not edit %}<div class="card">Noch keine DNS-Quelle. Mit <b>+ DNS-Quelle</b> das Active Directory oder die Firewall bzw. den Router angeben – dann trägt der Netzplan DNS-Server, Domain und die DNS-Namen selbst ein.</div>{% endif %}
 {% if edit %}<div class="card" style="margin-top:14px"><h2 style="margin-top:0;color:var(--text)">{{ 'DNS-Quelle bearbeiten' if edit.id else 'Neue DNS-Quelle' }}</h2>
@@ -7347,7 +7383,7 @@ tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel 
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
 /* eine feste Breite für die ganze Seite – bei jedem Netz und Standort gleich, zentriert */
-body main{max-width:2400px}table.ipt{width:100%}table.ipt th{white-space:nowrap}table.ipt td.pcell{min-width:220px}table.ipt td.note{white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis}
+body main{max-width:2400px}table.ipt{width:100%}table.ipt th{white-space:nowrap}table.ipt td.pcell{width:380px;min-width:380px;max-width:380px}table.ipt td.hn,table.ipt td.mach{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td.hn{width:210px;min-width:210px;max-width:210px}table.ipt td.mach{width:190px;min-width:190px;max-width:190px}td.pcell.pfold{white-space:nowrap;overflow:hidden}td.pcell.popen{white-space:normal}td.pcell .px{display:none}td.pcell.popen .px{display:inline-block}.tag.pmore{cursor:pointer;font-size:11px;margin:1px 3px 1px 0;background:var(--acc);color:#111}table.ipt td.note{white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis}
 </style>{% endblock %}{% block body %}
 <h1>IP-Netzplan</h1>
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
@@ -7392,11 +7428,11 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 {% macro portcell(ip) %}{% set ps = ((sc or {}).get("ports") or {}).get(ip) or [] %}{% if sc and (ip in (sc.ping or []) or (sc.ping is not defined and ip in (sc.ips or []) and not ps)) %}<span class="tag pt" title="antwortet auf Ping (ICMP) beim letzten Scan">ICMP</span>{% endif %}{% set sv = ((sc or {}).get("svc") or {}).get(ip) or {} %}{% for pn in ps|sort %}<span class="tag pt" title="Port {{ pn }} offen beim letzten Scan">{{ ports.get(pn) or sv.get(pn|string) or '' }} <span class="mut">{{ pn }}</span></span>{% endfor %}{% endmacro %}<table class="ipt"><tr><th>#</th><th style="width:14px;padding:0"></th><th>IP</th><th>Hostname</th><th>MAC</th><th>DNS-Name</th><th>Domain</th><th>Funktion</th><th>Typ</th><th>Betriebssystem</th><th>Ports &amp; Dienste</th><th>Maschine</th><th>Notiz</th><th></th></tr>
 {% for t in table %}{% for e in t.entries %}<tr {% if loop.first %}id="ip-{{ t.ip }}"{% endif %} class="k-{{ e.kind }}{{ ' conf' if e.conflict }}{{ ' mdup' if e.macdup }}{{ ' tgt' if e.src == 'ziel' }}{{ ' sel' if t.ip == sel_ip }}" data-e='{{ e|tojson }}' onclick="entDlg(this)">
 <td class="mut small nw"><span class="hg"></span>{{ t.n }}</td><td style="padding:3px 0">{% if t.online is not none %}<span class="{{ 'on' if t.online else 'off' }}" title="{{ 'online' if t.online else 'nicht erreicht' }} beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}{% if t.label %} <span class="small mut">{{ t.label }}</span>{% endif %}</td>
-<td>{% if e.src == 'ziel' %}<span class="mut">&#8594; geplant:</span> {% endif %}{% if e.name_dhcp %}<span title="vom Gerät selbst bei der DHCP-Anfrage gesendet (mitgehört, zuletzt {{ e.name_dhcp }}) – zum dauerhaften Übernehmen den Eintrag öffnen und speichern">{{ e.name }} <span class="mut small">&#128066;</span></span>{% else %}{{ e.name }}{% endif %}{% if e.conflict %} <span class="tag sec" title="Diese IP ist mehrfach vergeben">Konflikt</span>{% endif %}</td>
+<td class="hn" title="{{ e.name }}">{% if e.src == 'ziel' %}<span class="mut">&#8594; geplant:</span> {% endif %}{% if e.name_dhcp %}<span title="vom Gerät selbst bei der DHCP-Anfrage gesendet (mitgehört, zuletzt {{ e.name_dhcp }}) – zum dauerhaften Übernehmen den Eintrag öffnen und speichern">{{ e.name }} <span class="mut small">&#128066;</span></span>{% else %}{{ e.name }}{% endif %}{% if e.conflict %} <span class="tag sec" title="Diese IP ist mehrfach vergeben">Konflikt</span>{% endif %}</td>
 <td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation();return dupGo('{{ e.macdup[0].ip }}')" title="Diese MAC steht im selben Netz auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Einen der Einträge korrigieren. (Dieselbe MAC in verschiedenen Netzen, z. B. USB-LAN-Adapter an mehreren Standorten, gilt nicht als doppelt.)">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
 <td>{% if e.fqdns %}<details class="fq" onclick="event.stopPropagation()"><summary title="{{ e.fqdns|length + 1 }} DNS-Namen – klicken zum Aufklappen">{{ e.dns }} <span class="tag">+{{ e.fqdns|length }}</span></summary>{% for x in e.fqdns %}<div>{{ x }}</div>{% endfor %}</details>{% else %}{{ e.dns }}{% endif %}</td><td>{% set doms = ([e.domain] if e.domain else []) + ((([e.dns] if e.dns else []) + (e.fqdns or []))|map('domain_of')|reject('equalto', '')|list) %}{% if doms %}{% for x in doms|unique %}<div>{{ x }}</div>{% endfor %}{% elif n and n.domain %}<span class="mut">{{ n.domain }}</span>{% endif %}</td><td>{{ e.func }}</td>
 <td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif e.dhcp_os %}<span title="aus der Hersteller-Kennung der DHCP-Anfrage (mitgehört)">{{ e.dhcp_os }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td class="pcell"{% if loop.first %} data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
-<td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}{% for v in e.vh or [] %}<div class="nw"><a href="/maschine/{{ v.name }}" onclick="event.stopPropagation()" title="teilt sich diese virtuelle IP">{{ v.disp }}</a></div>{% endfor %}</td><td class="small note" title="{{ e.note }}">{{ e.note }}</td>
+<td class="mach" title="{{ (([e.hdisp] if e.host else []) + ((e.vh or [])|map(attribute='disp')|list))|join(', ') }}">{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}{% for v in e.vh or [] %}<div class="nw"><a href="/maschine/{{ v.name }}" onclick="event.stopPropagation()" title="teilt sich diese virtuelle IP">{{ v.disp }}</a></div>{% endfor %}</td><td class="small note" title="{{ e.note }}">{{ e.note }}</td>
 <td class="nw">{% if loop.first and e.src != 'ziel' %}<button type="button" class="small pscan" onclick="event.stopPropagation();portScan('{{ t.ip }}',this)" title="Ports dieses Geräts scannen (1000 häufigste)">Ports scannen</button> {% endif %}{% if e.kind == 'geplant' and e.new_ip and e.src != 'ziel' %}<form class="inl" method="post" action="/netzplan/uebernehmen" onclick="event.stopPropagation()" onsubmit="return confirm('{{ e.name }}: {{ e.ip }} → {{ e.new_ip }} jetzt übernehmen?{{ ' Die Adresse der Maschine wird mit geändert.' if e.host }}')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{ e.id }}"><button class="small">Übernehmen</button></form>{% endif %}</td></tr>
 {% else %}<tr {% if t.ip %}id="ip-{{ t.ip }}"{% endif %} class="free {{ t.cls }}{{ ' sel' if t.ip == sel_ip }}" data-ip="{{ t.ip }}" onclick="entDlg(this)"><td class="mut small">{{ t.n }}</td><td style="padding:3px 0">{% if t.online %}<span class="on" title="online beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}</td><td colspan="6" class="mut small">{{ t.label or 'frei' }}{% if t.online %} <span class="st-warn">– antwortet, aber kein Eintrag</span>{% endif %}</td><td class="small nw mut">{{ ((sc or {}).get("os") or {}).get(t.ip, "") if t.online }}</td><td>{{ portcell(t.ip) }}</td><td colspan="3"></td></tr>{% endfor %}
 {% endfor %}</table>
@@ -7475,6 +7511,13 @@ function netDlg(n){var sm=NF.elements.dns_main,dv=n.dnsv||{},ks=Object.keys(dv);
 document.querySelectorAll('.lg span[data-k]').forEach(function(x){x.onclick=function(){x.classList.toggle('act');
  x.parentNode.classList.toggle('on',!!x.parentNode.querySelector('.act'));flt()}});
 var NPLOC={{ loc|tojson }};
+function pfold(c){var t=[].slice.call(c.querySelectorAll('.tag.pt')),m=c.querySelector('.pmore');if(m)m.remove();c.classList.remove('popen');
+ // eingeklappt: nur so viele, wie mit „+n“ in eine Zeile passen (geschaetzte Breite, auch fuer ausgeblendete Zeilen), hoechstens 5
+ var w=t.map(function(x){return x.textContent.replace(/\\s+/g,' ').trim().length*6.3+17}),W=362,n=Math.min(5,t.length),fit=function(){var s=0;for(var i=0;i<n;i++)s+=w[i];return s+(n<t.length?34:0)<=W};
+ while(n>1&&!fit())n--;t.forEach(function(x,i){x.classList.toggle('px',i>=n)});c.classList.add('pfold');if(n>=t.length)return;
+ var r=t.length-n,b=document.createElement('span');b.className='tag pmore';b.textContent='+'+r;b.title='weitere '+r+' Ports anzeigen';
+ b.onclick=function(ev){ev.stopPropagation();var o=c.classList.toggle('popen');b.textContent=o?'weniger':'+'+r;b.title=o?'wieder einklappen':'weitere '+r+' Ports anzeigen'};c.appendChild(b)}
+document.addEventListener('DOMContentLoaded',function(){document.querySelectorAll('table.ipt td.pcell').forEach(pfold)});
 function unsel(){document.querySelectorAll('table.ipt tr.sel').forEach(function(x){x.classList.remove('sel')});
  if(location.search.indexOf('ip=')>=0){var u=new URL(location.href);u.searchParams.delete('ip');history.replaceState(null,'',u)}}
 document.addEventListener('click',function(ev){if(!ev.target.closest('a.tag.sec'))unsel()},true);
@@ -7527,7 +7570,7 @@ function startPoll(){POLL_ON=true;var seen=0,mine={{ ((sc or {}).get("time") or 
  else if(x.devs){Object.keys(x.devs).forEach(function(ip){var v=x.devs[ip],c=document.querySelector('td.pcell[data-ip="'+ip+'"]');
   if(c){var ic=c.querySelector('.tag.pt');ic=ic&&ic.textContent==='ICMP'?ic.outerHTML:'';
    c.innerHTML=ic+v.ports.map(function(p){return '<span class="tag pt" title="Port '+p[0]+' offen">'+esc(p[1])+' <span class="mut">'+p[0]+'</span></span>'}).join('');
-   c.style.transition='background .6s';c.style.background='#2d4a2d';setTimeout(function(){c.style.background=''},1200)}
+   pfold(c);c.style.transition='background .6s';c.style.background='#2d4a2d';setTimeout(function(){c.style.background=''},1200)}
   var o=document.querySelector('.osg[data-ip="'+ip+'"]');if(o&&v.os)o.textContent=v.os});seen=x.n}
  document.querySelectorAll('.hg.on').forEach(function(h){h.classList.remove('on');h.textContent=''});
  (x.active||[]).forEach(function(ip){var r=document.getElementById('ip-'+ip);var h=r&&r.querySelector('.hg');if(h){h.textContent='\\u231B';h.classList.add('on')}});
