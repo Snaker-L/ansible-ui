@@ -115,7 +115,15 @@ Für Benutzer setzt der Admin die 2FA unter *Benutzer → Bearbeiten* zurück.
 **DHCP mithören:** Geräte senden bei der Adress-Anfrage ihren Namen (DHCP-Option 12) als Rundruf ins Netz.
 Ansible-UI hört auf UDP-Port 67 nur zu (sendet nichts) und trägt die Namen bei Geräten ohne Namen im Netzplan ein
 (Kennzeichen 👂), Android/Windows auch als Betriebssystem. Das klappt nur mit `--network host` (oder macvlan) und nur
-für das Netz, in dem der Container steckt. Status unter *Netzplan → DHCP-Quellen*.
+für das Netz, in dem der Container steckt. Status unter *Netzplan → DHCP-Quellen*. Verbindet sich ein Gerät neu, trägt
+Ansible-UI es sofort in den Netzplan ein und prüft seine Ports und das Betriebssystem (je Gerät höchstens alle 6 Stunden).
+
+**Sophos: dynamische Leases per SSH** (optional, in der DHCP-Quelle): Ansible-UI erzeugt dafür einen eigenen Schlüssel
+(nur für die Sophos). SSH geht dort nur mit dem Konto admin – darum den Schlüssel unter *Verwaltung → Gerätezugriff*
+eintragen und SSH nur per Ausnahmeliste für die IP von Ansible-UI erlauben. Gelesen wird nur die Lease-Datei.
+
+**Betriebssystem-Erkennung** ohne Anmeldung: Windows-Version über die NTLM-Antwort (SMB/WinRM), Linux-Distribution über
+das SSH-Banner, VMware ESXi/vCenter über die Web-Service-Schnittstelle.
 Geräte über offene Ports und Ping gefunden; MAC-Adressen sieht der Container nur mit `--network host`.
 
 Im Netzplan (*Netz / Port scannen*) werden zuerst die erreichbaren Geräte gesucht (Ping, typische Ports), danach

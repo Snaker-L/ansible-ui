@@ -31,7 +31,9 @@ import sys
 import time
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 import uuid
 from functools import wraps
 
@@ -40,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.3.1"
+__version__ = "1.4.1"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -1991,7 +1993,7 @@ def machine(name=None):
     pbs = playbooks_for(h) if name else []
     if not is_admin():  # Benutzer: nur die Update-Playbooks
         pbs = [x for x in pbs if x.startswith("updates-installieren-")]
-    plan = [r for r in plan_rows()[1] if r.get("host") == name and r["src"] != "ziel"] if name and is_admin() else []
+    plan = [r for r in plan_rows()[1] if (r.get("host") == name or name in (r.get("vhosts") or [])) and r["src"] != "ziel"] if name and is_admin() else []
     return render_template("machine.html", h=h, name=name, f=f, s=summary(f), st=st, playbooks=pbs, plan=plan, kinds=IP_KINDS,
                            pb_default=f"updates-installieren-{h['group']}.yml", runs=runs, profiles=profiles_data(), plabel=profile_label(profile_for(h)) if name else "", facts_json=json.dumps(f, indent=1, ensure_ascii=False, default=str)[:400000])
 
@@ -3154,6 +3156,162 @@ def full_ports(ip):
     return [], {}  # ohne nmap bleibt es bei der eigenen Portliste
 
 
+def _der(tag, body):
+    n = len(body)
+    ln = bytes([n]) if n < 128 else (bytes([0x81, n]) if n < 256 else bytes([0x82, n >> 8, n & 255]))
+    return bytes([tag]) + ln + body
+
+
+def ntlm_negotiate_token():
+    """SPNEGO-verpacktes NTLMSSP_NEGOTIATE (nur Anfrage, keine Anmeldung)."""
+    ntlm = b"NTLMSSP\0" + struct.pack("<II", 1, 0xE2088297) + b"\0" * 16 + b"\x0a\x00\x63\x45\x00\x00\x00\x0f"
+    oid = bytes.fromhex("060a2b06010401823702020a")
+    init = _der(0x30, _der(0xA0, _der(0x30, oid)) + _der(0xA2, _der(0x04, ntlm)))
+    return _der(0x60, bytes.fromhex("06062b0601050502") + _der(0xA0, init))
+
+
+WIN_BUILDS = [  # (Build, Client, Server)
+    (7601, "Windows 7", "Windows Server 2008 R2"), (9200, "Windows 8", "Windows Server 2012"),
+    (9600, "Windows 8.1", "Windows Server 2012 R2"), (14393, "Windows 10 1607", "Windows Server 2016"),
+    (17763, "Windows 10 1809", "Windows Server 2019"), (19041, "Windows 10 2004", ""), (19042, "Windows 10 20H2", ""),
+    (19043, "Windows 10 21H1", ""), (19044, "Windows 10 21H2", ""), (19045, "Windows 10 22H2", ""),
+    (20348, "", "Windows Server 2022"), (22000, "Windows 11 21H2", ""), (22621, "Windows 11 22H2", ""),
+    (22631, "Windows 11 23H2", ""), (25398, "", "Windows Server 23H2"), (26100, "Windows 11 24H2", "Windows Server 2025"),
+    (26200, "Windows 11 25H2", "")]
+
+
+def ntlm_version(blob, server=None):
+    """Windows-Version aus einer NTLMSSP-Challenge lesen ('' wenn keine/unbrauchbar, z. B. Samba)."""
+    i = blob.find(b"NTLMSSP\0\x02\0\0\0")
+    if i < 0 or len(blob) < i + 56:
+        return ""
+    c = blob[i:]
+    if not struct.unpack("<I", c[20:24])[0] & 0x02000000:
+        return ""
+    major, minor, build = c[48], c[49], struct.unpack("<H", c[50:52])[0]
+    if major < 5 or not build:
+        return ""
+    names = next(((cl, sv) for b, cl, sv in WIN_BUILDS if b == build), None)
+    if not names:
+        return f"Windows {major}.{minor} (Build {build})"
+    cl, sv = names
+    name = (sv if server else cl) if (sv if server else cl) else (cl or sv)
+    if server is None and cl and sv:
+        name = f"{cl} / {sv.replace('Windows ', '')}"
+    return f"{name} (Build {build})"
+
+
+def smb_ntlm(ip, t=4):
+    """SMB2 Negotiate + Session-Setup mit NTLM-Negotiate: Windows antwortet mit seiner Version (ohne Anmeldung)."""
+    def hdr(cmd, mid):
+        return struct.pack("<4sHHIHHIIQIIQ16s", b"\xfeSMB", 64, 0, 0, cmd, 31, 0, 0, mid, 0, 0, 0, b"\0" * 16)
+
+    def send(sk, pkt):
+        sk.sendall(struct.pack(">I", len(pkt)) + pkt)
+        ln = struct.unpack(">I", sk.recv(4).rjust(4, b"\0"))[0] & 0xFFFFFF
+        data = b""
+        while len(data) < ln:
+            ch = sk.recv(ln - len(data))
+            if not ch:
+                break
+            data += ch
+        return data
+    with socket.create_connection((ip, 445), t) as sk:
+        sk.settimeout(t)
+        neg = struct.pack("<HHHHI16sQ", 36, 2, 1, 0, 0, os.urandom(16), 0) + struct.pack("<HH", 0x0202, 0x0210)
+        r = send(sk, hdr(0, 0) + neg)
+        if r[:4] != b"\xfeSMB":
+            return ""
+        tok = ntlm_negotiate_token()
+        ss = struct.pack("<HBBIIHHQ", 25, 0, 1, 0, 0, 88, len(tok), 0) + tok
+        return send(sk, hdr(1, 1) + ss)
+
+
+def winrm_ntlm(ip, t=4):
+    import base64 as b64
+    req = urllib.request.Request(f"http://{ip}:5985/wsman", data=b"", method="POST",
+                                 headers={"Authorization": "Negotiate " + b64.b64encode(ntlm_negotiate_token()).decode(),
+                                          "Content-Type": "application/soap+xml;charset=UTF-8"})
+    try:
+        urllib.request.urlopen(req, timeout=t)
+    except urllib.error.HTTPError as e:
+        for v in e.headers.get_all("WWW-Authenticate") or []:
+            if v.startswith("Negotiate ") and len(v) > 20:
+                return b64.b64decode(v.split()[1])
+    return b""
+
+
+def vmware_about(ip, t=5):
+    """VMware ESXi / vCenter: Version ueber die Web-Service-Schnittstelle (ServiceContent ist ohne Anmeldung lesbar)."""
+    body = ('<?xml version="1.0" encoding="UTF-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/" '
+            'xmlns:vim25="urn:vim25"><soapenv:Body><vim25:RetrieveServiceContent><vim25:_this type="ServiceInstance">'
+            'ServiceInstance</vim25:_this></vim25:RetrieveServiceContent></soapenv:Body></soapenv:Envelope>')
+    req = urllib.request.Request(f"https://{ip}/sdk", data=body.encode(), method="POST",
+                                 headers={"Content-Type": "text/xml; charset=utf-8", "SOAPAction": "urn:vim25/6.0"})
+    try:
+        x = urllib.request.urlopen(req, timeout=t, context=ssl._create_unverified_context()).read(300000).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001
+        return ""
+    m = re.search(r"<fullName>([^<]+)</fullName>", x)
+    return m.group(1).strip() if m else ""
+
+
+UBUNTU_SSH = {"7.2": "16.04", "7.6": "18.04", "8.2": "20.04", "8.9": "22.04", "9.6": "24.04", "9.7": "24.10", "9.9": "25.04", "10.0": "25.10"}
+DEBIAN_SSH = {"7.4": "9", "7.9": "10", "8.4": "11", "9.2": "12", "10.0": "13"}
+
+
+def ssh_os(ip, t=3):
+    """Betriebssystem aus dem SSH-Begruessungsbanner (z. B. 'SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u3')."""
+    with socket.create_connection((ip, 22), t) as sk:
+        sk.settimeout(t)
+        b = sk.recv(256).decode("latin1").splitlines()[0].strip()
+    m = re.match(r"SSH-[\d.]+-(\S+)\s*(.*)", b)
+    if not m:
+        return ""
+    soft, com = m.group(1), m.group(2)
+    v = re.match(r"OpenSSH_(\d+\.\d+)", soft)
+    ov = v.group(1) if v else ""
+    deb = re.search(r"deb(\d+)u", com)
+    if soft.startswith("OpenSSH_for_Windows"):
+        return "Windows (OpenSSH " + soft.split("_")[-1] + ")"
+    if "Raspbian" in com:
+        return "Raspberry Pi OS" + (f" (Debian {deb.group(1)})" if deb else "")
+    if "Ubuntu" in com:
+        return "Ubuntu" + (f" {UBUNTU_SSH[ov]}" if ov in UBUNTU_SSH else "")
+    if "Debian" in com:
+        n = deb.group(1) if deb else DEBIAN_SSH.get(ov, "")
+        return "Debian" + (f" {n}" if n else "")
+    if "FreeBSD" in com or "FreeBSD" in soft:
+        return "FreeBSD"
+    if soft.lower().startswith("dropbear"):
+        return "Linux (Embedded, Dropbear)"
+    if soft.startswith("Cisco"):
+        return "Cisco"
+    return ""
+
+
+def os_detail(ip, ports):
+    """Genauere Betriebssystem-Erkennung ueber die Dienste selbst (ohne Anmeldung); '' wenn nichts eindeutig."""
+    ps = set(ports)
+    tries = []
+    if 902 in ps or (443 in ps and not {445, 3389} & ps):
+        tries.append(lambda: vmware_about(ip))
+    if 445 in ps:
+        tries.append(lambda: ntlm_version(smb_ntlm(ip), server=True if {53, 389} <= ps else None))
+    if 5985 in ps:
+        tries.append(lambda: ntlm_version(winrm_ntlm(ip), server=True if {53, 389} <= ps else None))
+    if 22 in ps:
+        tries.append(lambda: ssh_os(ip))
+    for fn in tries:
+        try:
+            r = fn()
+        except Exception:  # noqa: BLE001 - Dienst antwortet nicht wie erwartet
+            r = ""
+        if r:
+            return r
+    return ""
+
+
 def os_guess(ports, nb=None, ttl=None):
     """Betriebssystem aus offenen Ports und der TTL der Ping-Antwort schaetzen (Linux/Unix 64, Windows 128, Netzgeraete 255)."""
     ps = set(ports)
@@ -4233,7 +4391,9 @@ def dhcp_parse(pkt):
         name = txt(raw).split(".")[0]
     ip = opts.get(50, b"")
     ip = socket.inet_ntoa(ip) if len(ip) == 4 else (socket.inet_ntoa(pkt[12:16]) if pkt[12:16] != b"\0\0\0\0" else "")
-    return {"mac": ":".join("%02X" % b for b in pkt[28:34]), "name": name, "vendor": txt(opts.get(60, b"")), "ip": ip}
+    mt = opts.get(53, b"\0")
+    return {"mac": ":".join("%02X" % b for b in pkt[28:34]), "name": name, "vendor": txt(opts.get(60, b"")), "ip": ip,
+            "type": mt[0] if mt else 0}
 
 
 def dhcp_vendor_os(v):
@@ -4249,6 +4409,52 @@ def dhcp_vendor_os(v):
     if v.startswith("dhcpcd") or v.startswith("udhcp"):
         return "Linux"
     return ""
+
+
+DHCP_AUTO_LAST = {}
+
+
+def dhcp_auto_add(mac, ip, name):
+    """Neu gehoertes Geraet: in den Netzplan eintragen (wie beim Scan) und seine Ports pruefen - hoechstens alle 6 h je Geraet."""
+    if time.time() - DHCP_AUTO_LAST.get(mac, 0) < 6 * 3600:
+        return
+    DHCP_AUTO_LAST[mac] = time.time()
+    time.sleep(6)  # Geraet braucht einen Moment, bis die Adresse aktiv ist
+    if subprocess.run(["ping", "-c", "2", "-W", "1", ip], capture_output=True).returncode != 0 and \
+            not any(tcp_ok(ip, pt, 1.0) for pt in (80, 443, 22, 445, 62078, 8080)):
+        return  # nicht erreichbar (Adresse abgelehnt oder anderes Netz)
+    with LOCK:
+        d = load("ipplan.json", {})
+        n = net_of(ip, d.get("nets", []))
+        if not n:
+            return  # Netz nicht im Netzplan
+        ents = d.setdefault("entries", [])
+        here = [e for e in ents if (entry_net(e, d["nets"]) or {}).get("id") == n["id"] and e.get("kind") != "alt"]
+        ch = False
+        for e in list(here):  # Geraet hat jetzt eine andere dynamische Adresse -> alten Auto-Eintrag entfernen
+            if e["ip"] != ip and e.get("auto") in (True, "scan") and e.get("kind") == "dynamisch" and (e.get("mac") or "").upper() == mac:
+                ents.remove(e)
+                ch = True
+        ex = [e for e in here if e["ip"] == ip and e in ents]
+        for e in ex:
+            if e.get("auto") in (True, "scan") and e.get("kind") == "dynamisch" and (e.get("mac") or "").upper() not in ("", mac):
+                e.update(mac=mac, name=name, dns="", changed=now())  # Adresse jetzt bei einem anderen Geraet
+                ch = True
+            elif not e.get("mac") or (not e.get("name") and name):
+                e["mac"] = e.get("mac") or mac
+                e["name"] = e.get("name") or name
+                ch = True
+        if not ex:
+            ents.append({"id": uuid.uuid4().hex[:10], "ip": ip, "name": name, "mac": mac, "mac_fake": False, "dns": "", "domain": "",
+                         "func": "", "kind": scan_kind(n, ip), "new_ip": "", "host": "", "note": "", "changed": now(),
+                         "auto": "scan", "nid": n["id"]})
+            ch = True
+        if ch:
+            save("ipplan.json", d)
+        if NETSCAN.get("running"):
+            return  # der laufende Scan erfasst das Geraet
+        NETSCAN.update(running=True, net=n["id"], phase=f"Ports von {ip} (neu verbunden)", done=0, total=1, active=[], stamp=None)
+    device_scan_job(n["id"], ip)
 
 
 def dhcp_sniff_loop():
@@ -4282,6 +4488,8 @@ def dhcp_sniff_loop():
                 changed = any(new[k] != old.get(k) for k in ("name", "vendor", "ip"))
                 seen[x["mac"]] = new
             DHCP_SNIFF["count"] += 1
+            if x["type"] == 3 and valid_ip(x["ip"]):  # DHCPREQUEST: Geraet verbindet sich -> eintragen und scannen
+                threading.Thread(target=dhcp_auto_add, args=(x["mac"], x["ip"], new["name"]), daemon=True).start()
             DHCP_SNIFF["last"] = f"{new['name'] or x['mac']} ({new['seen'][11:16]})"
             dirty = True
             if changed:
@@ -4302,6 +4510,7 @@ def plan_rows():
         r = dict(e, src="plan")
         h = hs.get(e.get("host") or "")
         r["host"], r["hdisp"] = (h["name"], display_name(h)) if h else ("", "")
+        r["vh"] = [{"name": x, "disp": display_name(hs[x])} for x in e.get("vhosts") or [] if x in hs]
         rows.append(r)
     linked = {(r["host"], r["ip"]) for r in rows if r["host"]}
     for h in hs.values():
@@ -4408,6 +4617,9 @@ def plan_host_changed(old_name, new_name, old_addrs, new_addrs):
             return
         ch = False
         for e in d.get("entries", []):
+            if old_name in (e.get("vhosts") or []):
+                ch = True
+                e["vhosts"] = [new_name if x == old_name else x for x in e["vhosts"] if new_name or x != old_name]
             if e.get("host") != old_name:
                 continue
             ch = True
@@ -4491,8 +4703,13 @@ def netplan_entry():
          "mac": f.get("mac", "").strip(), "mac_fake": bool(f.get("mac_fake")), "dns": clean(f.get("dns"), 120),
          "domain": clean(f.get("domain"), 120), "func": clean(f.get("func"), 160), "kind": kind,
          "new_ip": f.get("new_ip", "").strip() if kind == "geplant" else "",
-         "host": f.get("host", "") if any(h["name"] == f.get("host") for h in hosts()) else "",
+         "host": f.get("host", "") if kind != "virtuell" and any(h["name"] == f.get("host") for h in hosts()) else "",
          "note": clean(f.get("note"), 300), "changed": now()}
+    if kind == "virtuell":  # virtuelle IP: mehrere Maschinen teilen sie sich (keine Adress-Uebernahme)
+        hn = {h["name"] for h in hosts()}
+        vh = [x for x in dict.fromkeys(f.getlist("vhosts")) if x in hn]
+        if vh:
+            e["vhosts"] = vh
     e["dns"] = e["dns"].lower().rstrip(".")
     fq = [x.lower().rstrip(".") for x in re.split(r"[,;\s]+", f.get("fqdns", "")) if x]
     fq = [x for x in dict.fromkeys(fq) if re.match(r"^[a-z0-9_]([a-z0-9_-]*\.)+[a-z0-9-]+$", x) and x != e["dns"]]
@@ -4946,6 +5163,7 @@ def device_ports(nid, stamp, ip, known=(), nb=None, ttl=None):
         except Exception:  # noqa: BLE001 - dann bleiben die bekannten Ports
             ps, names = [], {}
         ps = sorted(set(ps) | set(known))
+        det = os_detail(ip, ps) if ps else ""
         with LOCK:
             d = load("ipplan.json", {})
             sc = (d.get("scans") or {}).get(nid)
@@ -4957,6 +5175,8 @@ def device_ports(nid, stamp, ip, known=(), nb=None, ttl=None):
                 sc.setdefault("ports", {}).pop(ip, None)
             sc.setdefault("svc", {})[ip] = {str(k): v for k, v in names.items() if k not in SCAN_PORTS}
             og = os_guess(ps, nb, ttl)
+            if det:
+                og = f"{og} ({det})" if og == "Proxmox VE" and not det.startswith("Proxmox") else det
             if og:
                 sc.setdefault("os", {})[ip] = og
             sc.setdefault("full", []).append(ip)
@@ -5242,7 +5462,7 @@ def dns_sources_page(edit):
     hide = lambda x: {k: v for k, v in x.items() if k != "password"} | {"has_pw": bool(x.get("password"))}  # noqa: E731
     dh = dhcp_data()["sources"]
     return render_template("dnssrc.html", srcs=[hide(x) for x in dns_data()["sources"]], edit=hide(edit) if edit else None,
-                           types=DNS_TYPES, hints=DNS_HINTS, dhcps=dh, dhcpnames={x["id"]: x["name"] for x in dh},
+                           types=DNS_TYPES, hints=DNS_HINTS, dhcps=[{k: v for k, v in x.items() if k != "password"} for x in dh], dhcpnames={x["id"]: x["name"] for x in dh},
                            nets=nets_with_sources())
 
 
@@ -5418,6 +5638,112 @@ def sophos_msg(why):
             f"(ab SFOS 22 unter {SOPHOS_API_MENU}); Benutzer und Passwort stimmen.")
 
 
+# ---- Sophos: dynamische Leases per SSH (Schluessel nur fuer die Sophos, Konto admin; liest nur Dateien)
+SOPHOS_KEY = "ssh/sophos_ed25519"
+SOPHOS_SSH_MENU = ("Verwaltung → Gerätezugriff (Administration → Device access): „Authentifizierung mit öffentlichem Schlüssel "
+                   "für admin“ (Public key authentication for admin) → Schlüssel hinzufügen")
+
+
+def own_lan_ip():
+    """IP, mit der Ansible-UI ins Netz geht (nur Anzeige; unter Docker-NAT die Container-IP)."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+            sk.connect(("192.0.2.1", 9))
+            ip = sk.getsockname()[0]
+        return "" if ip.startswith("172.17.") else ip  # Docker-Standardnetz: nicht die echte Adresse
+    except OSError:
+        return ""
+
+
+def sophos_pubkey():
+    """Eigener Schluessel nur fuer die Sophos-Firewalls (getrennt vom Ansible-Schluessel); wird beim ersten Mal erzeugt."""
+    k = p(SOPHOS_KEY)
+    if not os.path.exists(k):
+        os.makedirs(p("ssh"), mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "ansible-ui-sophos", "-f", k], check=True,
+                       capture_output=True)
+        os.chmod(k, 0o600)
+    with open(k + ".pub") as f:
+        return f.read().strip()
+
+
+def sophos_ssh(host, port, cmd, t=60):
+    """Ueber das Konsolenmenue der Sophos (Device Management → Advanced Shell) einen Lese-Befehl ausfuehren.
+    Die Menuepunkte werden per Text gesucht - fehlt einer, wird abgebrochen (nie eine Nummer blind waehlen)."""
+    import pty
+    import select
+    sophos_pubkey()
+    mfd, sfd = pty.openpty()
+    pr = subprocess.Popen(["ssh", "-tt", "-i", p(SOPHOS_KEY), "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
+                           "-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + p("ssh", "known_hosts_sophos"),
+                           "-o", "ConnectTimeout=10", "-p", str(port or 22), f"admin@{host}"],
+                          stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True)
+    os.close(sfd)
+    buf = [b""]
+
+    def until(pat, secs):
+        end = time.time() + secs
+        while time.time() < end:
+            m = re.search(pat, buf[0], re.S)
+            if m:
+                return m
+            r = select.select([mfd], [], [], 0.5)[0]
+            if r:
+                try:
+                    ch = os.read(mfd, 65536)
+                except OSError:
+                    ch = b""
+                if not ch:
+                    break
+                buf[0] += ch
+            elif pr.poll() is not None:
+                break
+        return re.search(pat, buf[0], re.S)
+
+    def send(x):
+        os.write(mfd, x.encode() + b"\r")
+
+    def txt():
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", buf[0].decode("utf-8", "replace"))
+    try:
+        if not until(rb"Select Menu Number", 25):
+            out = txt()
+            if "Permission denied" in out or "publickey" in out:
+                raise DhcpError(f"Die Sophos lehnt den SSH-Schlüssel ab – öffentlichen Schlüssel unter {SOPHOS_SSH_MENU} eintragen.")
+            if "refused" in out or "timed out" in out or "No route" in out or "Could not resolve" in out:
+                raise DhcpError("SSH auf der Sophos nicht erreichbar – unter Verwaltung → Gerätezugriff SSH nur für die IP von "
+                                "Ansible-UI erlauben (Ausnahmeliste für lokale Dienste / Local service ACL exception).")
+            raise DhcpError("Kein Sophos-Konsolenmenü nach der Anmeldung: " + (out.strip().splitlines() or ["keine Antwort"])[-1][:160])
+        m = re.search(r"(\d+)\.\s*Device Management", txt())
+        if not m:
+            raise DhcpError("Sophos-Konsolenmenü unbekannt („Device Management“ fehlt) – abgebrochen, nichts ausgeführt.")
+        buf[0] = b""
+        send(m[1])
+        if not until(rb"Advanced Shell.*Select Menu Number", 15):
+            raise DhcpError("Sophos-Konsolenmenü unbekannt („Advanced Shell“ fehlt) – abgebrochen, nichts ausgeführt.")
+        m = re.search(r"(\d+)\.\s*Advanced Shell", txt())
+        buf[0] = b""
+        send(m[1])
+        until(rb"[#$>] ?$", 10)
+        buf[0] = b""
+        one = cmd.replace("\\\n", " ").replace("\n", " ")
+        send(f"echo ANSIUI_BEGIN; {one}; echo ANSIUI_END")
+        m = until(rb"\nANSIUI_BEGIN\r?\n(.*?)\r?\nANSIUI_END", t)
+        if not m:
+            raise DhcpError("Die Sophos-Shell hat nicht geantwortet (Zeitüberschreitung).")
+        send("exit")
+        return m[1].decode("utf-8", "replace").replace("\r\n", "\n")
+    finally:
+        pr.kill()
+        os.close(mfd)
+
+
+def sophos_ssh_leases(s):
+    """Dynamische Leases der Sophos per SSH (ISC dhcpd / Kea) - nur die dynamischen, Reservierungen liefert die API."""
+    r = parse_lease_files(sophos_ssh(s["host"], s.get("ssh_port") or 22, LEASE_CMD))
+    return [x for x in r["leases"] if x.get("kind") == "dynamic"]
+
+
 def dhcp_sophos(s):
     from xml.sax.saxutils import escape
     import xml.etree.ElementTree as ET
@@ -5476,7 +5802,18 @@ def dhcp_sophos(s):
         for le in srv.findall("StaticLease/Lease"):
             if valid_ip(le.findtext("IPAddress")):
                 leases.append(lease(le.findtext("IPAddress").strip(), le.findtext("MACAddress") or "", le.findtext("HostName") or "", "static"))
-    return {"pools": pools, "leases": leases, "opts": opts, "note": "dynamische Leases liefert die Sophos-API nicht – die zeigt der Netzscan"}
+    note = "dynamische Leases liefert die Sophos-API nicht – die zeigt der Netzscan (oder „Leases per SSH lesen“ einschalten)"
+    if s.get("ssh"):
+        try:
+            have = {x["ip"] for x in leases}
+            dyn = [x for x in sophos_ssh_leases(s) if x["ip"] not in have]
+            leases += dyn
+            note = f"{len(dyn)} dynamische Leases mit Gerätenamen per SSH gelesen"
+        except DhcpError as e:
+            note = f"SSH: {e}"
+        except Exception as e:  # noqa: BLE001
+            note = f"SSH: {e}"
+    return {"pools": pools, "leases": leases, "opts": opts, "note": note}
 
 
 def dhcp_opnsense(s):
@@ -5910,6 +6247,7 @@ def dhcp_sources():
                  "user": f.get("user", "").strip()[:120], "password": f.get("password") or (old or {}).get("password", ""),
                  "tls_verify": bool(f.get("tls_verify")), "https": bool(f.get("https")), "machine": f.get("machine", ""),
                  "enabled": bool(f.get("enabled")), "last": (old or {}).get("last"),
+                 "ssh": typ == "sophos" and bool(f.get("ssh")), "ssh_port": int(f.get("ssh_port") or 22) if (f.get("ssh_port") or "22").isdigit() else 22,
                  "nets": [x for x in f.getlist("nets") if any(n["id"] == x for n in ipplan()["nets"])]}
             err = None
             if typ == "machine":
@@ -5947,7 +6285,8 @@ def dhcp_sources():
             ({"type": request.args.get("typ") if request.args.get("typ") in DHCP_TYPES else "sophos", "enabled": True, "https": True} if eid else None)
     hide = lambda x: {k: v for k, v in x.items() if k != "password"} | {"has_pw": bool(x.get("password"))}  # noqa: E731
     return render_template("dhcp.html", srcs=[hide(x) for x in dhcp_data()["sources"]], edit=hide(edit) if edit else None,
-                           test=test, types=DHCP_TYPES, hints=DHCP_HINTS, running=DHCP_STATE.get("running"), sniff=DHCP_SNIFF, sniff_n=len(dhcp_seen()),
+                           test=test, types=DHCP_TYPES, hints=DHCP_HINTS, running=DHCP_STATE.get("running"), sniff=DHCP_SNIFF,
+                           sophos_key=sophos_pubkey() if edit else "", my_ip=own_lan_ip() if edit else "", sniff_n=len(dhcp_seen()),
                            nets=nets_with_sources(),
                            hostlist=sorted(hosts(), key=lambda h: display_name(h).lower()),
                            report=DHCP_STATE.get("report"), dhcp_last=load("ipplan.json", {}).get("dhcp_last"))
@@ -6848,7 +7187,7 @@ DNSSRC_T = """{% extends "base.html" %}{% block title %}DNS-Quellen{% endblock %
 {% if srcs %}<table><tr><th>Name</th><th>Typ</th><th>Ziel</th><th>Letzte Abfrage</th><th></th></tr>
 {% for x in srcs %}<tr{% if not x.enabled %} class="off"{% endif %}><td><b>{{ x.name }}</b><div class="small mut">für: {% if x.nets %}{{ x.nets|map('net_label')|join(', ') }}{% else %}alle Netze{% endif %}</div></td><td class="small">{{ types[x.type] }}</td>
 <td class="small">{% if x.type == 'ad' %}<span class="mono">{{ x.servers }}</span>{% if x.user %}<div class="mut">Konto {{ x.user }}</div>{% else %}<div class="mut">ohne Konto – nur Domain und DNS-Server</div>{% endif %}{% else %}{{ dhcpnames.get(x.dhcp) or '– DHCP-Quelle fehlt –' }}{% endif %}</td>
-<td class="small">{% set l = x.last %}{% if x.type == 'fw' %}<span class="mut">mit dem DHCP-Abgleich</span>{% elif not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span>{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
+<td class="small">{% set l = x.last %}{% if x.type == 'fw' %}<span class="mut">mit dem DHCP-Abgleich</span>{% set ds = dhcps|selectattr('id', 'equalto', x.dhcp)|first %}{% if ds and ds.type == 'sophos' and not ds.ssh %}<div class="st-warn" style="margin-top:4px">Die Sophos gibt die Gerätenamen nicht per DNS heraus. Für die Namen der dynamischen Geräte in der <a href="/netzplan/dhcp?edit={{ ds.id }}">DHCP-Quelle</a> „Leases per SSH lesen“ einschalten – mit eigenem SSH-Schlüssel, der nur vom Ansible-UI-Server aus erlaubt ist.</div>{% endif %}{% elif not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span>{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
 <td><a class="btn" href="/netzplan/dns-quellen?edit={{ x.id }}">Bearbeiten</a></td></tr>{% endfor %}</table>
 {% elif not edit %}<div class="card">Noch keine DNS-Quelle. Mit <b>+ DNS-Quelle</b> das Active Directory oder die Firewall bzw. den Router angeben – dann trägt der Netzplan DNS-Server, Domain und die DNS-Namen selbst ein.</div>{% endif %}
 {% if edit %}<div class="card" style="margin-top:14px"><h2 style="margin-top:0;color:var(--text)">{{ 'DNS-Quelle bearbeiten' if edit.id else 'Neue DNS-Quelle' }}</h2>
@@ -6910,6 +7249,17 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 <div style="display:flex;gap:18px;flex-wrap:wrap;margin-top:10px"><label class="plain f-tls"><input type="checkbox" name="tls_verify" value="1" {{ 'checked' if edit.tls_verify }}> Zertifikat prüfen</label>
 <label class="plain f-https"><input type="checkbox" name="https" value="1" {{ 'checked' if edit.https }}> HTTPS</label>
 <label class="plain"><input type="checkbox" name="enabled" value="1" {{ 'checked' if edit.enabled }}> aktiv</label></div>
+<div class="f-sophos" style="margin-top:12px;border:1px solid var(--line);border-radius:8px;padding:10px 12px">
+<label class="plain"><input type="checkbox" name="ssh" value="1" {{ 'checked' if edit.ssh }} onchange="document.getElementById('sshbox').style.display=this.checked?'':'none'"> <b>Dynamische Leases mit Gerätenamen per SSH lesen</b></label>
+<div class="small mut">Die Sophos-API liefert nur Pools und Reservierungen. Die gerade vergebenen Adressen mit Gerätenamen (z. B. Handys) gibt es nur per SSH – Ansible-UI liest dort nur die Lease-Datei und ändert nichts.</div>
+<div id="sshbox" style="{{ '' if edit.ssh else 'display:none' }};margin-top:8px">
+<div class="small">SSH auf der Sophos geht nur mit dem Konto <b>admin</b>. Darum <b>kein Passwort</b>, sondern ein eigener Schlüssel, der nur vom Ansible-UI-Server aus benutzt werden darf:</div>
+<ol class="small" style="margin:6px 0 8px 18px;padding:0">
+<li>Auf der Sophos unter <b>Verwaltung → Gerätezugriff</b> (Administration → Device access) „<b>Authentifizierung mit öffentlichem Schlüssel für admin</b>“ (Public key authentication for admin) aktivieren und diesen Schlüssel hinzufügen:
+<div style="display:flex;gap:6px;margin:4px 0"><input class="mono" readonly value="{{ sophos_key }}" style="flex:1;font-size:12px" onclick="this.select()"><button type="button" onclick="navigator.clipboard.writeText(this.previousElementSibling.value);this.textContent='kopiert'">Kopieren</button></div></li>
+<li>SSH in der Tabelle der Zonen <b>nicht</b> für ganze Zonen freigeben, sondern unten unter „<b>Ausnahmeliste für lokale Dienste</b>“ (Local service ACL exception) eine Regel anlegen: Dienst SSH, Quelle = nur die IP von Ansible-UI{% if my_ip %} (<span class="mono">{{ my_ip }}</span>){% endif %}, Aktion Akzeptieren.</li>
+<li>Speichern &amp; Verbindung testen.</li></ol>
+<div style="max-width:160px"><label>SSH-Port</label><input name="ssh_port" type="number" value="{{ edit.ssh_port or 22 }}"></div></div></div>
 {% if nets %}<div style="margin-top:12px"><label>Gilt für die Netze <span class="mut">(keins ausgewählt = alle Netze, die die Quelle kennt)</span></label>
 <div style="margin-top:4px"><select class="nsf" style="width:auto" title="nur Netze dieser Quelle zeigen – ausgeblendete Haken bleiben erhalten" onchange="var v=this.value;this.parentNode.nextElementSibling.querySelectorAll('tr[data-src]').forEach(r=>r.style.display=(!v||r.dataset.src.split(\'|\').includes(v))?'':'none')"><option value="">alle Quellen</option>{% for q in nets|map(attribute="srcs")|sum(start=[])|unique|sort %}<option>{{ q }}</option>{% endfor %}{% if nets|rejectattr("srcs")|list %}<option value="-">ohne Quelle</option>{% endif %}</select></div><table class="netsel" style="margin-top:4px"><tr><th style="width:30px"><input type="checkbox" class="nall" title="alle gezeigten an/aus" onclick="this.closest('table').querySelectorAll('input[name=nets]').forEach(c=>{if(c.closest('tr').style.display!='none')c.checked=this.checked})"></th><th>Netz</th><th>Adressbereich</th><th>VLAN</th><th>Quelle</th><th>Standort</th></tr>{% for x in nets %}<tr data-src="{{ x.srcs|join('|') or '-' }}" onclick="if(event.target.tagName!='INPUT'){var c=this.querySelector('input');c.checked=!c.checked;c.onchange()}" style="cursor:pointer"><td><input type="checkbox" name="nets" value="{{ x.id }}" onchange="var t=this.closest('table'),a=t.querySelectorAll('input[name=nets]');t.querySelector('.nall').checked=[...a].every(c=>c.checked)" {{ 'checked' if x.id in (edit.nets or []) }}></td><td>{{ x.name or x.cidr }}</td><td class="mono small">{{ x.cidr }}</td><td class="small">{{ x.vlan or '–' }}</td><td class="small mut">{{ x.srcs|join(', ') or '–' }}</td><td class="small mut">{{ x.location or '–' }}</td></tr>{% endfor %}</table><script>document.currentScript.previousElementSibling.querySelector('.nall').checked=[...document.currentScript.previousElementSibling.querySelectorAll('input[name=nets]')].every(c=>c.checked)</script></div>{% endif %}
 <div class="hint" id="hint"></div>
@@ -6928,6 +7278,7 @@ function ty(){var t=document.querySelector('#df select[name=type]').value,m=t===
  document.querySelectorAll('#df .f-mac').forEach(function(e){e.style.display=m?'':'none'});
  document.querySelectorAll('#df .f-tls').forEach(function(e){e.style.display=(m||t==='fritzbox')?'none':''});
  document.querySelectorAll('#df .f-https').forEach(function(e){e.style.display=t==='mikrotik'?'':'none'});
+ document.querySelectorAll('#df .f-sophos').forEach(function(e){e.style.display=t==='sophos'?'':'none'});
  document.getElementById('pdef').textContent=PORTS[t]?'(leer = '+PORTS[t]+')':'';
  document.getElementById('ulab').textContent=ULAB[t]||'Benutzer';document.getElementById('plab').textContent=PLAB[t]||'Passwort';
  document.getElementById('hint').textContent=HINTS[t]||''}
@@ -7045,7 +7396,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 <td class="mono">{{ e.mac }}{% if e.mac_fake %} <span class="tag" title="fiktive / zufällige MAC">fiktiv</span>{% elif e.mac_auto %} <span class="tag" title="aus Info Device">auto</span>{% endif %}{% if e.macdup %} <a class="tag sec" href="/netzplan?ip={{ e.macdup[0].ip }}" onclick="event.stopPropagation();return dupGo('{{ e.macdup[0].ip }}')" title="Diese MAC steht im selben Netz auch bei:&#10;{% for o in e.macdup %}{{ o.ip }} {{ o.name }} ({{ o.net }})&#10;{% endfor %}Anklicken = dorthin springen. Einen der Einträge korrigieren. (Dieselbe MAC in verschiedenen Netzen, z. B. USB-LAN-Adapter an mehreren Standorten, gilt nicht als doppelt.)">doppelt: {{ e.macdup[0].ip }}{% if e.macdup|length > 1 %} +{{ e.macdup|length - 1 }}{% endif %}</a>{% endif %}</td>
 <td>{% if e.fqdns %}<details class="fq" onclick="event.stopPropagation()"><summary title="{{ e.fqdns|length + 1 }} DNS-Namen – klicken zum Aufklappen">{{ e.dns }} <span class="tag">+{{ e.fqdns|length }}</span></summary>{% for x in e.fqdns %}<div>{{ x }}</div>{% endfor %}</details>{% else %}{{ e.dns }}{% endif %}</td><td>{% set doms = ([e.domain] if e.domain else []) + ((([e.dns] if e.dns else []) + (e.fqdns or []))|map('domain_of')|reject('equalto', '')|list) %}{% if doms %}{% for x in doms|unique %}<div>{{ x }}</div>{% endfor %}{% elif n and n.domain %}<span class="mut">{{ n.domain }}</span>{% endif %}</td><td>{{ e.func }}</td>
 <td class="small nw" title="{{ kinds[e.kind] }}{% if e.src == 'maschine' %} · aus der Maschinenliste{% elif e.auto == 'dhcp' %} · vom DHCP-Server{% elif e.auto %} · per Scan{% endif %}">{{ kshort[e.kind] }}{% if e.src == 'ziel' %} (jetzt {{ e.from_ip }}){% elif e.kind == 'geplant' and e.new_ip %} &#8594; {{ e.new_ip }}{% endif %}</td><td class="small nw">{% set ho = hostos.get(e.host) if e.host %}{% if ho %}<span title="aus den Device-Infos der Maschine">{{ ho }}</span>{% elif e.dhcp_os %}<span title="aus der Hersteller-Kennung der DHCP-Anfrage (mitgehört)">{{ e.dhcp_os }}</span>{% elif loop.first %}<span class="mut osg" data-ip="{{ t.ip }}" title="geschätzt beim letzten Scan (offene Ports, TTL der Ping-Antwort)">{{ ((sc or {}).get("os") or {}).get(t.ip, "") }}</span>{% endif %}</td><td class="pcell"{% if loop.first %} data-ip="{{ t.ip }}"{% endif %}>{{ portcell(t.ip) if loop.first }}</td>
-<td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}</td><td class="small note" title="{{ e.note }}">{{ e.note }}</td>
+<td>{% if e.host %}<a href="/maschine/{{ e.host }}" onclick="event.stopPropagation()">{{ e.hdisp }}</a>{% endif %}{% for v in e.vh or [] %}<div class="nw"><a href="/maschine/{{ v.name }}" onclick="event.stopPropagation()" title="teilt sich diese virtuelle IP">{{ v.disp }}</a></div>{% endfor %}</td><td class="small note" title="{{ e.note }}">{{ e.note }}</td>
 <td class="nw">{% if loop.first and e.src != 'ziel' %}<button type="button" class="small pscan" onclick="event.stopPropagation();portScan('{{ t.ip }}',this)" title="Ports dieses Geräts scannen (1000 häufigste)">Ports scannen</button> {% endif %}{% if e.kind == 'geplant' and e.new_ip and e.src != 'ziel' %}<form class="inl" method="post" action="/netzplan/uebernehmen" onclick="event.stopPropagation()" onsubmit="return confirm('{{ e.name }}: {{ e.ip }} → {{ e.new_ip }} jetzt übernehmen?{{ ' Die Adresse der Maschine wird mit geändert.' if e.host }}')"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{ e.id }}"><button class="small">Übernehmen</button></form>{% endif %}</td></tr>
 {% else %}<tr {% if t.ip %}id="ip-{{ t.ip }}"{% endif %} class="free {{ t.cls }}{{ ' sel' if t.ip == sel_ip }}" data-ip="{{ t.ip }}" onclick="entDlg(this)"><td class="mut small">{{ t.n }}</td><td style="padding:3px 0">{% if t.online %}<span class="on" title="online beim letzten Scan">&#9679;</span>{% endif %}</td><td class="mono">{{ t.ip }}</td><td colspan="6" class="mut small">{{ t.label or 'frei' }}{% if t.online %} <span class="st-warn">– antwortet, aber kein Eintrag</span>{% endif %}</td><td class="small nw mut">{{ ((sc or {}).get("os") or {}).get(t.ip, "") if t.online }}</td><td>{{ portcell(t.ip) }}</td><td colspan="3"></td></tr>{% endfor %}
 {% endfor %}</table>
@@ -7063,8 +7414,10 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 <div style="grid-column:span 2"><label>Weitere DNS-Namen <span class="mut">(einer pro Zeile)</span></label><textarea name="fqdns" rows="3" class="mono" style="width:100%"></textarea></div>
 <div><label>Domain</label><input name="domain" placeholder="{{ n.domain if n else '' }}"></div>
 <div><label>Funktion</label><input name="func" placeholder="z. B. Drucker Büro"></div>
-<div><label>Maschine (Verknüpfung) <span class="mut" style="cursor:help" title="Verbindet diese IP mit einer Maschine aus der Maschinenliste (die Ansible-UI verwaltet).">&#9432;</span></label><select name="host"><option value="">– keine –</option>{% for h in hostlist %}<option value="{{ h.name }}">{{ h.disp }}</option>{% endfor %}</select>
-<div class="small mut" style="margin-top:4px">Nur für Geräte, die auch in der <a href="/">Maschinenliste</a> stehen. Dann kommt das Betriebssystem aus deren Device-Infos, und eine IP-Änderung hier (Typ statisch oder DHCP-Statisch) wird automatisch ins Adressfeld der Maschine übernommen. Für alle anderen Geräte „– keine –“ lassen.</div></div>
+<div><div id="hsw"><label>Maschine (Verknüpfung) <span class="mut" style="cursor:help" title="Verbindet diese IP mit einer Maschine aus der Maschinenliste (die Ansible-UI verwaltet und patcht).">&#9432;</span></label><select name="host"><option value="">– keine –</option>{% for h in hostlist %}<option value="{{ h.name }}">{{ h.disp }}</option>{% endfor %}</select>
+<div class="small mut" style="margin-top:4px">Gehört diese IP zu einer Maschine aus der <a href="/">Maschinenliste</a> (die Ansible-UI patcht), hier auswählen: Dann kommt das Betriebssystem aus deren Device-Infos, die IP erscheint auf der Seite der Maschine, und eine IP-Änderung hier (Typ Statisch oder DHCP-Statisch) wird ins Adressfeld der Maschine übernommen. Für Drucker, Handys usw. „– keine –“ lassen. Teilen sich mehrere Maschinen diese IP: Typ „virtuell“ wählen, dann lassen sich mehrere anhaken.</div></div>
+<div id="vhw" style="display:none"><label>Maschinen, die sich diese IP teilen</label><div style="max-height:190px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:4px 8px">{% for h in hostlist %}<label class="plain" style="display:block;margin:2px 0"><input type="checkbox" name="vhosts" value="{{ h.name }}"> {{ h.disp }}</label>{% else %}<span class="mut small">keine Maschinen</span>{% endfor %}</div>
+<div class="small mut" style="margin-top:4px">Virtuelle IP (z. B. Cluster-IP, Keepalived/VRRP, Load-Balancer), die zwischen den angehakten Maschinen wandert. Sie wird <b>nicht</b> in die Adressen der Maschinen eingetragen, erscheint aber auf deren Seiten.</div></div></div>
 </div><label>Notiz</label><input name="note">
 <div class="hint" id="edh">Mit verknüpfter Maschine und Typ „fest“ / „DHCP-Reservierung“ wird eine neue oder geänderte IP auch in die Adressen der Maschine eingetragen.</div>
 <p><button class="acc">Speichern</button> <button type="button" onclick="ed.close()">Abbrechen</button>
@@ -7098,11 +7451,12 @@ var EF=document.querySelector('#ed form'),NF=document.querySelector('#nd form');
 function entDlg(tr){var e=tr&&tr.dataset.e?JSON.parse(tr.dataset.e):{ip:tr?tr.dataset.ip:'',kind:'fest'};
  if(e.src=='ziel')e=Object.assign({},e,{ip:e.from_ip});
  ['id','ip','name','mac','dns','domain','func','new_ip','host','note'].forEach(function(k){EF.elements[k].value=e[k]||''});EF.elements.aliases.value=(e.aliases||[]).join(', ');EF.elements.fqdns.value=(e.fqdns||[]).join(String.fromCharCode(10));
- EF.elements.kind.value=e.kind||'fest';EF.elements.orig_ip.value=e.ip||'';EF.elements.mac_fake.checked=!!e.mac_fake;
+ EF.elements.kind.value=e.kind||'fest';EF.querySelectorAll('input[name=vhosts]').forEach(function(c){c.checked=(e.vhosts||[]).indexOf(c.value)>=0||(e.kind=='virtuell'&&c.value==e.host&&!(e.vhosts||[]).length)});EF.elements.orig_ip.value=e.ip||'';EF.elements.mac_fake.checked=!!e.mac_fake;
  document.getElementById('eddel').style.display=e.id?'':'none';
  document.getElementById('edt').textContent=e.id?'Eintrag bearbeiten':(e.host?'Adresse von '+(e.hdisp||e.host)+' (aus der Maschine)':'Neuer Eintrag');
  kindChg();ed.showModal()}
-function kindChg(){document.getElementById('nipw').style.display=EF.elements.kind.value=='geplant'?'':'none'}
+function kindChg(){var k=EF.elements.kind.value;document.getElementById('nipw').style.display=k=='geplant'?'':'none';
+ document.getElementById('hsw').style.display=k=='virtuell'?'none':'';document.getElementById('vhw').style.display=k=='virtuell'?'':'none'}
 function rndMac(){var b=crypto.getRandomValues(new Uint8Array(6));b[0]=(b[0]&0xfc)|2;
  EF.elements.mac.value=Array.from(b).map(function(x){return x.toString(16).padStart(2,'0')}).join(':').toUpperCase();EF.elements.mac_fake.checked=true}
 function calc(v){var el=document.getElementById('ncalc');if(!/^\\d+\\.\\d+\\.\\d+\\.\\d+\\/\\d+$/.test(v.trim())){el.innerHTML='';return}
