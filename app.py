@@ -40,7 +40,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.3.0"
+__version__ = "1.3.1"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -6991,7 +6991,7 @@ tr.k-alt td{background:#3d1616;text-decoration:line-through;opacity:.7}tr.k-dyna
 .on{color:var(--ok)}.off{color:#56606f}.ni label i{font-style:normal;font-size:11px}
 .ask{margin-top:12px;border:1px solid var(--warn);border-radius:8px;padding:10px 12px;background:#2a2513}.ask .opt{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:8px 10px}.ask .opt{padding:10px 12px}.ask .opt .small{margin:4px 0 0;line-height:1.4}.ask .opt .btn{display:inline-block;margin-top:12px}.ask .opt form{margin-top:12px}tr.tgt td{background:#2c2812;font-style:italic}
 tr.free.dhcp td{background:#33231b}tr.free.net td,tr.free.bc td,tr.free.gw td{background:#1f2633}
-tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel td{outline:2px solid var(--acc)}tr.flash td{animation:fl 1.6s ease-out}@keyframes fl{0%,30%{background:#7a5a12}}
+tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel td{box-shadow:inset 0 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.sel td:first-child{box-shadow:inset 2px 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.sel td:last-child{box-shadow:inset -2px 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.flash td{animation:fl 1.6s ease-out}@keyframes fl{0%,30%{background:#7a5a12}}
 .lg span{display:inline-block;padding:1px 8px;border-radius:4px;margin-right:4px;font-size:12px}.lg span[data-k]{cursor:pointer;border:1px solid transparent;user-select:none}.lg span[data-k]:hover{border-color:var(--mut)}.lg.on span[data-k]{opacity:.4}.lg.on span[data-k].act{opacity:1;border-color:var(--acc)}
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
@@ -7121,6 +7121,11 @@ function netDlg(n){var sm=NF.elements.dns_main,dv=n.dnsv||{},ks=Object.keys(dv);
 document.querySelectorAll('.lg span[data-k]').forEach(function(x){x.onclick=function(){x.classList.toggle('act');
  x.parentNode.classList.toggle('on',!!x.parentNode.querySelector('.act'));flt()}});
 var NPLOC={{ loc|tojson }};
+function unsel(){document.querySelectorAll('table.ipt tr.sel').forEach(function(x){x.classList.remove('sel')});
+ if(location.search.indexOf('ip=')>=0){var u=new URL(location.href);u.searchParams.delete('ip');history.replaceState(null,'',u)}}
+document.addEventListener('click',function(ev){if(!ev.target.closest('a.tag.sec'))unsel()},true);
+['q','fm'].forEach(function(i){var x=document.getElementById(i);if(x)x.addEventListener('input',unsel)});
+document.querySelectorAll('.lg span[data-k]').forEach(function(x){x.addEventListener('click',unsel,true)});
 function flt(){var q=document.getElementById('q').value.toLowerCase(),m=document.getElementById('fm').value,lgs=[].slice.call(document.querySelectorAll('.lg span.act'));
  document.querySelectorAll('table.ipt tr[onclick]').forEach(function(tr){var free=tr.classList.contains('free'),
   warn=tr.classList.contains('conf')||tr.classList.contains('mdup')||tr.classList.contains('k-reserviert')||tr.classList.contains('k-geplant')||tr.classList.contains('tgt')||tr.classList.contains('k-unklar');
