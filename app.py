@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.10"
+__version__ = "1.4.14"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -3450,6 +3450,13 @@ def scan():
                 start(scan_job, ips, clean(f.get("targets"), 300))
             return redirect(url_for("scan"))
         sel = [ip for ip in f.getlist("sel") if valid_ip(ip)]
+        with LOCK:  # Eingaben jeder Zeile merken (Hostname, Gruppe, Profil, Benutzer, Standort) – bei jedem Absenden
+            for ip in {x["ip"] for x in st.get("hosts", [])}:
+                if f.get("g_" + ip):
+                    st["choice"][ip] = scan_cand(ip, f)
+        if act == "keep":  # sofort gespeichert, wenn ein Feld geaendert wird
+            scan_save()
+            return ("", 204)
         if (act or "").startswith("hide:"):  # Knopf in einer Zeile
             sel, act = [act.split(":", 1)[1]] if valid_ip(act.split(":", 1)[1]) else [], "hide"
         if act == "unhide":  # oben: Ausgewaehlte einblenden
@@ -3483,10 +3490,7 @@ def scan():
                 flash(msg, "ok")
             return redirect(url_for("scan"))
         cands = [scan_cand(ip, f) for ip in sel]
-        with LOCK:  # Auswahl und Einstellungen merken (bleiben nach dem Neuladen erhalten)
-            for ip in {x["ip"] for x in st.get("hosts", [])}:
-                if f.get("g_" + ip):
-                    st["choice"][ip] = scan_cand(ip, f)
+        with LOCK:  # Auswahl merken (bleibt nach dem Neuladen erhalten)
             st["sel"] = sel
         if not cands:
             flash("Bitte mindestens ein Gerät auswählen (Häkchen links).", "err")
@@ -3534,15 +3538,40 @@ def scan():
     for h in hosts():
         for a in addr_list(h):
             hmap.setdefault(a, {"name": h["name"], "disp": display_name(h)})
-    rows, hid = [], load("scanhide.json", {})
+    rows, hid, pd = [], load("scanhide.json", {}), ipplan()
+    ekind, ename = {}, {}
+    for e in pd["entries"]:
+        if e.get("kind") not in ("alt", "geplant", "reserviert") and valid_ip(e.get("ip", "")):
+            if e.get("kind") != "unklar":
+                ekind.setdefault(e["ip"], e["kind"])
+            if e.get("name"):
+                ename.setdefault(e["ip"], e["name"])
+    seen = {v.get("ip"): v.get("name") for v in dhcp_seen().values() if v.get("name") and v.get("ip")}
+
+    def hostname(x):
+        """Namensvorschlag und woher er kommt."""
+        for v, src in (((x.get("dns") or "").split(".")[0], "DNS (Reverse-Lookup)"), (x.get("nb", ""), "NetBIOS (Windows-Name des Geräts)"),
+                       (ename.get(x["ip"], ""), "Netzplan (z. B. DHCP-Leases der Firewall)"), (seen.get(x["ip"], ""), "DHCP-Anfrage des Geräts (mitgehört)")):
+            if v:
+                return v, src
+        return "", ""
+    def ipart(ip):
+        """Statisch/dynamisch: aus dem Netzplan, sonst nach dem DHCP-Pool des Netzes."""
+        if ip in ekind:
+            return ekind[ip], "laut Netzplan"
+        n = net_of(ip, pd["nets"])
+        if n and (n.get("dhcp_from") or n.get("dhcp_to") or n.get("pools")):
+            return scan_kind(n, ip), "nach dem DHCP-Pool des Netzes " + (n.get("name") or n["cidr"])
+        return "fest", "kein DHCP-Pool bekannt (Netz nicht im Netzplan oder ohne Pool) – daher statisch"
     for x in st.get("hosts", []):
         h = hid.get(x["ip"])
         new = sorted(set(x.get("ports") or []) - set((h or {}).get("sig") or [])) if h else []
-        rows.append(dict(x, known=hmap.get(x["ip"]), suggest=(x.get("dns") or "").split(".")[0] or x.get("nb", ""),
+        hn = hostname(x)
+        rows.append(dict(x, known=hmap.get(x["ip"]), suggest=hn[0], suggest_src=hn[1],
                          loc=guess_location({"address": x["ip"], "name": x.get("dns", "")}),
-                         hidden=bool(h) and not new, hid_new=new, hid_time=(h or {}).get("time", "")))
+                         hidden=bool(h) and not new, hid_new=new, hid_time=(h or {}).get("time", ""), ipk=ipart(x["ip"])))
     return render_template("scan.html", st=st, rows=rows, suggest=scan_suggest(), ports=SCAN_PORTS,
-                           profiles=profiles_data(), locs=loc_names(), n_hidden=sum(1 for r in rows if r["hidden"] and not r["known"]))
+                           profiles=profiles_data(), locs=loc_names(), kshort=IP_KINDS_SHORT, n_hidden=sum(1 for r in rows if r["hidden"] and not r["known"]))
 
 
 def scan_sig(x):
@@ -7172,14 +7201,21 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 <span class="mut small">Für ausgewählte setzen:</span><select id="bg" style="width:auto"><option value="">Gruppe …</option>{% for g in groups %}<option>{{ g }}</option>{% endfor %}</select>
 <select id="bp" style="width:auto"><option value="-">Profil …</option><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}">{{ pr.name }} ({{ pr.type }})</option>{% endfor %}</select>
 <select id="bl" style="width:auto"><option value="">Standort …</option>{% for l in locs %}<option>{{ l }}</option>{% endfor %}</select><button type="button" onclick="bulk()">setzen</button></div>
-<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th>Gefunden</th><th>Name</th><th>Gruppe</th><th title="Womit sich Ansible anmeldet: Benutzer und Passwort bzw. SSH-Schlüssel. „Standard der Gruppe“ = das Standardprofil von linux bzw. windows (Einstellungen → Zugangsprofile).">Zugangsprofil <span class="mut">&#9432;</span></th><th title="Anmeldename für SSH bzw. WinRM. Leer = der Benutzer aus dem Zugangsprofil (bei „Standard der Gruppe“ das Standardprofil von linux bzw. windows). Nur ausfüllen, wenn sich an diesem Gerät ein anderer Benutzer anmelden soll, z. B. pi – Passwort bzw. Schlüssel kommen weiter aus dem Profil.">Benutzer <span class="mut">&#9432;</span></th><th>Standort</th><th>Verbindungstest</th><th>Ausblenden</th></tr>
+<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th title="statisch oder per DHCP – aus dem Netzplan bzw. nach dem DHCP-Pool des Netzes">IP-Art</th><th>Dienste</th><th title="Vorschlag aus DNS, NetBIOS, Netzplan oder DHCP – frei änderbar, gilt beim Hinzufügen als Name der Maschine">Hostname <span class="mut">&#9432;</span></th><th>Gruppe</th><th title="Womit sich Ansible anmeldet: Benutzer und Passwort bzw. SSH-Schlüssel. „Standard der Gruppe“ = das Standardprofil von linux bzw. windows (Einstellungen → Zugangsprofile).">Zugangsprofil <span class="mut">&#9432;</span></th><th title="Anmeldename für SSH bzw. WinRM. Leer = der Benutzer aus dem Zugangsprofil (bei „Standard der Gruppe“ das Standardprofil von linux bzw. windows). Nur ausfüllen, wenn sich an diesem Gerät ein anderer Benutzer anmelden soll, z. B. pi – Passwort bzw. Schlüssel kommen weiter aus dem Profil.">Benutzer <span class="mut">&#9432;</span></th><th>Standort</th><th>Verbindungstest</th><th>Ausblenden</th></tr>
+<tr class="sfr"><th><span class="mut" style="cursor:help;font-size:15px" title="Suche mit Platzhaltern: * = beliebig viele Zeichen, ? = genau ein Zeichen – auch mehrfach, z. B. *5*. Beispiele: *.1 = nur Adressen, die auf .1 enden (nicht .15); 192.168.*.250; sophos* = Wörter, die mit sophos beginnen; *5* = alles mit einer 5. Ohne * wird der Text irgendwo im Eintrag gesucht. Groß/klein ist egal.">&#9432;</span></th><th><input data-c="1" placeholder="IP / MAC …"></th><th><select data-c="2" data-x="1"><option value="">alle</option>{% for k in ["fest", "dhcp", "dynamisch", "virtuell"] %}<option>{{ kshort[k] }}</option>{% endfor %}</select></th><th><input data-c="3" placeholder="z. B. SSH"></th><th><input data-c="4" placeholder="Hostname …"></th>
+<th><select data-c="5" data-x="1"><option value="">alle</option>{% for g in groups %}<option>{{ g }}</option>{% endfor %}</select></th>
+<th><select data-c="6" data-x="1"><option value="">alle</option><option>Standard der Gruppe</option>{% for pr in profiles.profiles %}<option>{{ pr.name }}</option>{% endfor %}</select></th>
+<th><input data-c="7" placeholder="Benutzer …"></th>
+<th><select data-c="8" data-x="1"><option value="">alle</option>{% for l in locs %}<option>{{ l }}</option>{% endfor %}</select></th>
+<th><input data-c="9" placeholder="z. B. Fehler"></th><th><button type="button" class="small" onclick="document.querySelectorAll('tr.sfr input,tr.sfr select').forEach(function(e){e.value=''});flt()" title="alle Spaltenfilter leeren">&#10005; Filter</button></th></tr>
 {% for x in rows %}{% set c = st.choice.get(x.ip, {}) %}{% set t = st.tests.get(x.ip) %}
 <tr class="{{ 'known' if x.known }}{{ ' mgmt' if (22 in x.ports or 5985 in x.ports or 5986 in x.ports) }}{{ ' hid' if x.hidden and not x.known }}">
 <td>{% if not x.known %}<input type="checkbox" name="sel" value="{{ x.ip }}" {{ 'checked' if x.ip in (st.sel or []) }}>{% endif %}</td>
 <td class="mono">{{ x.ip }}{% if x.mac %}<div class="small mut">{{ x.mac }}</div>{% endif %}{% if x.hid_new %}<div class="small st-warn" title="war ausgeblendet (seit {{ x.hid_time }}) – jetzt ist mehr offen">wieder da: neu {% for pn in x.hid_new %}{{ ports.get(pn, pn) }}{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}</td>
+<td class="small nw" title="{{ x.ipk[1] }}">{{ kshort[x.ipk[0]] }}</td>
 <td class="small">{% for pn in x.ports %}<span class="tag p">{{ ports[pn] }}</span>{% endfor %}{% if x.ping %}<span class="tag p">Ping</span>{% endif %}{% if x.dns %}<div class="mut">{{ x.dns }}</div>{% endif %}</td>
 {% if x.known %}<td colspan="7"><a href="/maschine/{{ x.known.name }}">{{ x.known.disp }}</a> <span class="mut small">– schon in der Maschinenliste</span></td>
-{% else %}<td><input name="n_{{ x.ip }}" value="{{ c.name or x.suggest }}" placeholder="{{ x.ip }}" style="min-width:150px"></td>
+{% else %}<td><input name="n_{{ x.ip }}" value="{{ c.name or x.suggest }}" placeholder="{{ x.ip }}" style="min-width:150px" title="Name, unter dem das Gerät als Maschine angelegt wird – frei änderbar">{% if c.name and c.name != x.suggest and c.name != x.ip %}<div class="small mut">von dir geändert{% if x.suggest %} (Vorschlag: {{ x.suggest }}){% endif %}</div>{% elif x.suggest %}<div class="small mut">aus {{ x.suggest_src }}</div>{% else %}<div class="small mut">kein Name gefunden</div>{% endif %}</td>
 <td><select name="g_{{ x.ip }}" onchange="pf(this)" style="width:auto">{% for g in groups %}<option {{ 'selected' if (c.group or x.guess or 'linux') == g }}>{{ g }}</option>{% endfor %}</select>{% if not c.group and not x.guess %}<div class="small st-warn">geraten</div>{% endif %}</td>
 <td><select name="p_{{ x.ip }}" style="width:auto;max-width:220px"><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}" {{ 'selected' if c.profile == pr.id }}>{{ pr.name }}</option>{% endfor %}</select></td>
 <td><input name="u_{{ x.ip }}" value="{{ c.user }}" placeholder="aus Profil" style="width:110px" title="Anmeldename für SSH bzw. WinRM. Leer = der Benutzer aus dem Zugangsprofil (bei „Standard der Gruppe“ das Standardprofil von linux bzw. windows). Nur ausfüllen, wenn sich an diesem Gerät ein anderer Benutzer anmelden soll, z. B. pi – Passwort bzw. Schlüssel kommen weiter aus dem Profil."></td>
@@ -7189,15 +7225,27 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 {% endfor %}</table>
 <p style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button name="act" value="test">&#128268; Verbindung testen</button> <button class="acc" name="act" value="add">+ Ausgewählte hinzufügen</button>
 <label class="plain"><input type="checkbox" name="after" value="1" checked> danach Info Device + Updates prüfen</label></p>
-<style>button.hidb{background:#3a2a12;border-color:var(--warn);color:var(--warn)}button.unhb{background:#15301d;border-color:var(--ok);color:var(--ok)}tr:hover button.hidb{opacity:1}</style>
-<div class="hint"><b>Zugangsprofil / Benutzer:</b> Das Zugangsprofil legt fest, womit sich Ansible anmeldet (Benutzer und Passwort bzw. SSH-Schlüssel). „Benutzer“ leer lassen = Benutzer aus dem Profil; nur ausfüllen, wenn sich an diesem einen Gerät ein anderer Benutzer anmelden soll (z. B. pi) – Passwort bzw. Schlüssel kommen trotzdem aus dem Profil.<br>
+<style>tr.sfr th{position:static;padding:4px 6px;background:var(--panel)}tr.sfr input,tr.sfr select{width:100%;min-width:70px;font-size:12px;padding:3px 6px}button.hidb{background:#3a2a12;border-color:var(--warn);color:var(--warn)}button.unhb{background:#15301d;border-color:var(--ok);color:var(--ok)}tr:hover button.hidb{opacity:1}</style>
+<div class="hint"><b>Filter:</b> In den Textfeldern über der Tabelle gehen Platzhalter – <code>*</code> = beliebig viele Zeichen, <code>?</code> = genau eines, auch mehrfach (z. B. <code>*.1</code>, <code>192.168.*.250</code>, <code>*5*</code>). Ohne <code>*</code> wird der Text irgendwo gesucht.<br>
+<b>Hostname:</b> Vorschlag aus DNS (Reverse-Lookup), dem Windows-Namen (NetBIOS), dem Netzplan oder der mitgehörten DHCP-Anfrage – die Quelle steht unter dem Feld. Du kannst ihn frei ändern; er wird beim Hinzufügen der Name der Maschine (im DNS selbst ändert sich dadurch nichts).<br>
+<b>Zugangsprofil / Benutzer:</b> Das Zugangsprofil legt fest, womit sich Ansible anmeldet (Benutzer und Passwort bzw. SSH-Schlüssel). „Benutzer“ leer lassen = Benutzer aus dem Profil; nur ausfüllen, wenn sich an diesem einen Gerät ein anderer Benutzer anmelden soll (z. B. pi) – Passwort bzw. Schlüssel kommen trotzdem aus dem Profil.<br>
 „Verbindung testen“ meldet sich mit genau diesen Einstellungen per SSH bzw. WinRM an (Ansible-Ping) – die Geräte werden dafür nicht angelegt.
 Kein passendes Zugangsprofil? <a href="/profil/neu?typ=linux">Linux-Profil</a> / <a href="/profil/neu?typ=windows">Windows-Profil</a> anlegen.
 Den SSH-Schlüssel und die Vorbereitung der Maschinen (Firewall, WinRM) findest du unter <a href="/einstellungen">Einstellungen</a>.</div></form>{% endif %}
 <script>
+function wm(p,ts){p=(p||'').toLowerCase().trim();if(!p)return true;ts=ts.map(function(t){return (t||'').toLowerCase().replace(/\\s+/g,' ').trim()});
+ if(!/[*?]/.test(p))return ts.join(' ').indexOf(p)>=0;
+ var r=new RegExp('^'+p.replace(/[.+^${}()|[\\]\\\\]/g,'\\\\$&').replace(/\\*/g,'.*').replace(/\\?/g,'.')+'$');
+ return ts.some(function(t){return r.test(t)||t.split(/[\\s(),;\\[\\]]+/).some(function(w){return w&&r.test(w)})})}
+function tx(el){var a=[];(function w(n){n.childNodes.forEach(function(c){if(c.nodeType===3)a.push(c.nodeValue);else if(c.nodeType===1)w(c)})})(el);return a.join(' ')}
+function cellv(tr,col){var i=0,tds=tr.children;for(var k=0;k<tds.length;k++){i+=tds[k].colSpan||1;if(i>col){var td=tds[k],e=td.querySelector('select,input:not([type=checkbox])');
+ return (e?(e.tagName==='SELECT'?(e.selectedOptions[0]||{}).text||'':(e.value||e.placeholder)):tx(td)).replace(/\\s+/g,' ').trim()}}return ''}
 function flt(){var hk=document.getElementById('hk'),om=document.getElementById('om'),sh=document.getElementById('sh');if(!hk)return;
+ var fs=[].slice.call(document.querySelectorAll('tr.sfr [data-c]')).filter(function(e){return e.value}).map(function(e){return {c:+e.dataset.c,v:e.value.toLowerCase(),x:!!e.dataset.x}});
+ try{var sv={};document.querySelectorAll('tr.sfr [data-c]').forEach(function(e){sv[e.dataset.c]=e.value});sessionStorage.setItem('scflt',JSON.stringify(sv))}catch(e){}
  document.querySelectorAll('table.scan tr.known, table.scan tr:not(.known)').forEach(function(tr){if(!tr.querySelector('td'))return;
-  var h=tr.classList.contains('hid'),hide=(hk.checked&&tr.classList.contains('known'))||(om.checked&&!tr.classList.contains('mgmt'))||(h&&!sh.checked);
+  var h=tr.classList.contains('hid'),hide=(hk.checked&&tr.classList.contains('known'))||(om.checked&&!tr.classList.contains('mgmt'))||(h&&!sh.checked)||
+   fs.some(function(f){var v=cellv(tr,f.c);return f.x?v.toLowerCase()!==f.v:!wm(f.v,[v])});
   tr.style.display=hide?'none':'';tr.querySelectorAll('td:not(:last-child)').forEach(function(td){td.style.opacity=h?'.55':''});var c=tr.querySelector('input[name=sel]');if(c&&hide)c.checked=false})}
 function pf(sel){var p=sel.closest('tr').querySelector('select[name^=p_]');if(!p)return;
  p.querySelectorAll('option[data-t]').forEach(function(o){o.hidden=o.dataset.t!==sel.value});
@@ -7206,7 +7254,13 @@ function bulk(){var g=bg.value,pv=bp.value,l=bl.value;document.querySelectorAll(
  if(g){var s=tr.querySelector('select[name^=g_]');s.value=g;pf(s)}
  if(pv!=='-'){var p=tr.querySelector('select[name^=p_]'),o=p.querySelector('option[value="'+pv+'"]');if(!o||!o.hidden)p.value=pv}
  if(l)tr.querySelector('select[name^=l_]').value=l})}
-document.querySelectorAll('select[name^=g_]').forEach(pf);flt();
+document.querySelectorAll('select[name^=g_]').forEach(pf);
+try{var sv=JSON.parse(sessionStorage.getItem('scflt')||'{}');document.querySelectorAll('tr.sfr [data-c]').forEach(function(e){if(sv[e.dataset.c])e.value=sv[e.dataset.c]})}catch(e){}
+document.querySelectorAll('tr.sfr input').forEach(function(e){e.addEventListener('input',flt)});
+(function(){var sf=document.getElementById('sf');if(!sf)return;var tm;
+ sf.addEventListener('change',function(ev){if(!/^[ngpul]_/.test(ev.target.name||''))return;clearTimeout(tm);tm=setTimeout(function(){
+  var fd=new FormData(sf);fd.set('act','keep');fetch('/scan',{method:'POST',body:fd}).then(function(r){if(r.ok){var t=ev.target;t.style.transition='box-shadow .4s';t.style.boxShadow='0 0 0 2px var(--ok)';setTimeout(function(){t.style.boxShadow=''},900)}})},150)})})();document.querySelectorAll('tr.sfr select').forEach(function(e){e.addEventListener('change',flt)});
+flt();
 (function poll(){fetch('/scan/status').then(function(r){return r.json()}).then(function(s){
  var pt=document.getElementById('pt');if(pt)pt.textContent=s.phase+' '+s.done+' / '+s.total;
  if(!s.running&&pt){location.reload();return}
@@ -7430,7 +7484,7 @@ tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel 
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
 /* eine feste Breite für die ganze Seite – bei jedem Netz und Standort gleich, zentriert */
-body main{max-width:2400px}table.ipt{width:100%}table.ipt th{white-space:nowrap}table.ipt td.pcell{width:380px;min-width:380px;max-width:380px}table.ipt td.hn,table.ipt td.mach{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td.hn{width:210px;min-width:210px;max-width:210px}table.ipt td.mach{width:190px;min-width:190px;max-width:190px}td.pcell.pfold{white-space:nowrap;overflow:hidden}td.pcell.popen{white-space:normal}td.pcell .px{display:none}td.pcell.popen .px{display:inline-block}.tag.pmore{cursor:pointer;font-size:11px;margin:1px 3px 1px 0;background:var(--acc);color:#111}table.ipt td.note{white-space:nowrap;max-width:340px;overflow:hidden;text-overflow:ellipsis}
+body main{max-width:2400px}table.ipt{width:100%;table-layout:fixed}table.ipt tr:first-child th:nth-child(1){width:44px}table.ipt tr:first-child th:nth-child(2){width:14px}table.ipt tr:first-child th:nth-child(3){width:175px}table.ipt tr:first-child th:nth-child(4){width:210px}table.ipt tr:first-child th:nth-child(5){width:150px}table.ipt tr:first-child th:nth-child(6){width:210px}table.ipt tr:first-child th:nth-child(7){width:130px}table.ipt tr:first-child th:nth-child(8){width:150px}table.ipt tr:first-child th:nth-child(9){width:140px}table.ipt tr:first-child th:nth-child(10){width:230px}table.ipt tr:first-child th:nth-child(11){width:380px}table.ipt tr:first-child th:nth-child(12){width:190px}table.ipt tr:first-child th:nth-child(14){width:120px}table.ipt td:nth-child(5),table.ipt td:nth-child(9),table.ipt td:nth-child(10){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td:nth-child(6),table.ipt td:nth-child(7),table.ipt td:nth-child(8){overflow-wrap:anywhere}table.ipt th{white-space:nowrap}table.ipt td.pcell{width:380px;min-width:380px;max-width:380px}table.ipt td.hn,table.ipt td.mach{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td.hn{width:210px;min-width:210px;max-width:210px}table.ipt td.mach{width:190px;min-width:190px;max-width:190px}td.pcell.pfold{white-space:nowrap;overflow:hidden}td.pcell.popen{white-space:normal}td.pcell .px{display:none}td.pcell.popen .px{display:inline-block}.tag.pmore{cursor:pointer;font-size:11px;margin:1px 3px 1px 0;background:var(--acc);color:#111}table.ipt td.note{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>{% endblock %}{% block body %}
 <h1>IP-Netzplan</h1>
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
@@ -7468,7 +7522,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 
 
 </div>{% endif %}
-<div class="bar"><input id="q" placeholder="Suchen (Name, IP, MAC, Funktion …)" style="max-width:320px" oninput="flt()">
+<div class="bar"><input id="q" placeholder="Suchen (Name, IP, MAC, Funktion …) – * und ? als Platzhalter" title="Suche mit Platzhaltern: * = beliebig viele Zeichen, ? = genau ein Zeichen – auch mehrfach, z. B. *5*. Beispiele: *.1 = nur Adressen, die auf .1 enden (nicht .15); 192.168.*.250; sophos* = Wörter, die mit sophos beginnen; *5* = alles mit einer 5. Ohne * wird der Text irgendwo im Eintrag gesucht. Groß/klein ist egal." style="max-width:320px" oninput="flt()"><span class="mut" style="cursor:help;margin:0 4px 0 -2px;font-size:15px" title="Suche mit Platzhaltern: * = beliebig viele Zeichen, ? = genau ein Zeichen – auch mehrfach, z. B. *5*. Beispiele: *.1 = nur Adressen, die auf .1 enden (nicht .15); 192.168.*.250; sophos* = Wörter, die mit sophos beginnen; *5* = alles mit einer 5. Ohne * wird der Text irgendwo im Eintrag gesucht. Groß/klein ist egal.">&#9432;</span>
 <select id="fm" style="width:auto" onchange="flt()"><option value="alle">alle Adressen</option><option value="belegt">nur belegte</option><option value="frei">nur freie</option><option value="warn">nur Konflikte / Platzhalter / geplant / unklar</option></select>
 <span class="lg small" title="anklicken = nur diese Art zeigen (mehrere möglich), nochmal = aus"><span data-k="k-fest k-unklar" style="background:#15301e" title="IP fest am Gerät eingetragen (außerhalb des DHCP-Pools)">Statisch</span><span data-k="k-dhcp" style="background:#123a36" title="feste Zuordnung (Reservierung) im DHCP-Server">DHCP-Statisch</span><span data-k="k-virtuell" style="background:#152a47">virtuell</span><span data-k="k-reserviert k-geplant" style="background:#3a3112">Platzhalter / geplant</span><span data-k="k-alt" style="background:#3d1616;text-decoration:line-through">außer Betrieb</span><span data-k="conf mdup" style="background:#4a1c1c">doppelt (IP / MAC)</span><span data-k="k-dynamisch" style="background:#2e2340" title="vom DHCP-Server aus dem Pool vergeben">DHCP-Dynamisch</span><span data-k="dhcp" data-free="1" style="background:#33231b">DHCP-Pool (frei)</span>
 {% if sc %}<span class="on">&#9679;</span> online beim letzten Scan{% endif %}</span></div>
@@ -7570,10 +7624,15 @@ function unsel(){document.querySelectorAll('table.ipt tr.sel').forEach(function(
 document.addEventListener('click',function(ev){if(!ev.target.closest('a.tag.sec'))unsel()},true);
 ['q','fm'].forEach(function(i){var x=document.getElementById(i);if(x)x.addEventListener('input',unsel)});
 document.querySelectorAll('.lg span[data-k]').forEach(function(x){x.addEventListener('click',unsel,true)});
-function flt(){var q=document.getElementById('q').value.toLowerCase(),m=document.getElementById('fm').value,lgs=[].slice.call(document.querySelectorAll('.lg span.act'));
+function wm(p,ts){p=(p||'').toLowerCase().trim();if(!p)return true;ts=ts.map(function(t){return (t||'').toLowerCase().replace(/\\s+/g,' ').trim()});
+ if(!/[*?]/.test(p))return ts.join(' ').indexOf(p)>=0;
+ var r=new RegExp('^'+p.replace(/[.+^${}()|[\\]\\\\]/g,'\\\\$&').replace(/\\*/g,'.*').replace(/\\?/g,'.')+'$');
+ return ts.some(function(t){return r.test(t)||t.split(/[\\s(),;\\[\\]]+/).some(function(w){return w&&r.test(w)})})}
+function tx(el){var a=[];(function w(n){n.childNodes.forEach(function(c){if(c.nodeType===3)a.push(c.nodeValue);else if(c.nodeType===1)w(c)})})(el);return a.join(' ')}
+function flt(){var q=document.getElementById('q').value,m=document.getElementById('fm').value,lgs=[].slice.call(document.querySelectorAll('.lg span.act'));
  document.querySelectorAll('table.ipt tr[onclick]').forEach(function(tr){var free=tr.classList.contains('free'),
   warn=tr.classList.contains('conf')||tr.classList.contains('mdup')||tr.classList.contains('k-reserviert')||tr.classList.contains('k-geplant')||tr.classList.contains('tgt')||tr.classList.contains('k-unklar');
-  var ok=(!q||tr.textContent.toLowerCase().indexOf(q)>=0)&&(m=='alle'||(m=='frei'&&free)||(m=='belegt'&&!free)||(m=='warn'&&warn))&&
+  var ok=wm(q,[].map.call(tr.cells,tx))&&(m=='alle'||(m=='frei'&&free)||(m=='belegt'&&!free)||(m=='warn'&&warn))&&
    (!lgs.length||lgs.some(function(x){return (x.dataset.free?free:!free)&&x.dataset.k.split(' ').some(function(c){return tr.classList.contains(c)})}));
   tr.style.display=ok?'':'none'});
  var sel=document.querySelector('table.ipt tr.sel');if(sel)sel.style.display='';
