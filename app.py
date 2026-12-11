@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.16"
+__version__ = "1.4.17"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -4935,6 +4935,19 @@ def netplan_net():
              "pools": (old or {}).get("pools", []) if old and old["cidr"] == str(net) else [],
              "domain": clean(f.get("domain"), 120), "vlan": clean(f.get("vlan"), 20), "note": clean(f.get("note"), 300),
              "location": f.get("location") if f.get("location") in loc_names() else ""}
+        if f.get("location") == "__neu":  # neuen Standort gleich hier anlegen
+            nl = f.get("location_new", "").strip()
+            if not LOCNAME_RE.match(nl):
+                flash("Neuer Standort: bitte einen Namen angeben (höchstens 40 Zeichen, ohne < > \" ' & / \\).", "err")
+                return redirect(url_for("netplan", netz=(old or {}).get("id", "")))
+            with LOCK:
+                locs = locations()
+                hit = next((x["name"] for x in locs if x["name"].lower() == nl.lower()), None)
+                if not hit:
+                    locs.append({"name": nl, "nets": []})
+                    save("locations.json", locs)
+                    flash(f"Standort „{nl}“ angelegt.", "ok")
+            n["location"] = hit or nl
         if old and old.get("location") and f.get("location") is None:
             n["location"] = old["location"]
         dns = [x for x in re.split(r"[,;\s]+", f.get("dns", "")) if x]
@@ -7522,6 +7535,8 @@ tr.free.dhcp td{background:#33231b}tr.free.net td,tr.free.bc td,tr.free.gw td{ba
 tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel td{box-shadow:inset 0 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.sel td:first-child{box-shadow:inset 2px 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.sel td:last-child{box-shadow:inset -2px 2px 0 var(--acc),inset 0 -2px 0 var(--acc)}tr.flash td{animation:fl 1.6s ease-out}@keyframes fl{0%,30%{background:#7a5a12}}
 .lg span{display:inline-block;padding:1px 8px;border-radius:4px;margin-right:4px;font-size:12px}.lg span[data-k]{cursor:pointer;border:1px solid transparent;user-select:none}.lg span[data-k]:hover{border-color:var(--mut)}.lg.on span[data-k]{opacity:.4}.lg.on span[data-k].act{opacity:1;border-color:var(--acc)}
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
+.lcnt{display:inline-block;min-width:18px;padding:0 5px;margin-left:3px;border-radius:9px;background:rgba(255,255,255,.12);text-align:center;font-weight:600}
+.btn.acc .lcnt{background:rgba(0,0,0,.28);color:#fff}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2;cursor:grab;user-select:none;-webkit-user-drag:none;touch-action:none}
 .netbtn.lift{position:fixed;z-index:1000;pointer-events:none;cursor:grabbing;transform:rotate(-2deg) scale(1.05);box-shadow:0 10px 28px rgba(0,0,0,.55),0 0 0 2px var(--acc);opacity:.95}
 .netph{display:inline-block;border:2px dashed var(--acc);border-radius:8px;background:rgba(255,140,0,.08);box-sizing:border-box;transition:width .1s}
@@ -7531,8 +7546,8 @@ body main{max-width:2400px}table.ipt{width:100%;table-layout:fixed}table.ipt tr:
 </style>{% endblock %}{% block body %}
 <h1>IP-Netzplan</h1>
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
- <a class="btn {{ 'acc' if not loc }}" href="/netzplan?standort=">Alle <span class="mut small">{{ allnets|length }}</span></a>
- {% for l in nlocs %}<a class="btn {{ 'acc' if loc == l }}" href="/netzplan?standort={{ l|urlencode }}">{{ 'ohne Standort' if l == '-' else l }} <span class="mut small">{{ loc_counts[l] }}</span></a>{% endfor %}</div>{% endif %}
+ <a class="btn {{ 'acc' if not loc }}" href="/netzplan?standort=">Alle <span class="small lcnt">{{ allnets|length }}</span></a>
+ {% for l in nlocs %}<a class="btn {{ 'acc' if loc == l }}" href="/netzplan?standort={{ l|urlencode }}">{{ 'ohne Standort' if l == '-' else l }} <span class="small lcnt">{{ loc_counts[l] }}</span></a>{% endfor %}</div>{% endif %}
 <div class="bar">{% set dupc = allnets|map(attribute='cidr')|list %}{% for x in nets %}<a class="btn netbtn {{ 'acc' if n and x.id == n.id }}" href="/netzplan?netz={{ x.id }}" draggable="false" data-id="{{ x.id }}" title="Klicken = Netz öffnen · mit gedrückter Maustaste ziehen = Reihenfolge ändern (wird sofort gespeichert)">{{ x.name or x.cidr }}<small>{{ x.cidr }} · {{ stats[x.id] }} belegt{% if x.dsrc_name and dupc.count(x.cidr) > 1 %} · {{ x.dsrc_name }}{% endif %}</small></a>{% endfor %}
 {% if orphans %}<a class="btn netbtn {{ 'acc' if not n }}" href="/netzplan?netz=-">Ohne Netz<small>{{ orphans|length }} Einträge</small></a>{% endif %}
 <button type="button" onclick="netDlg({})">+ Netz</button></div>
@@ -7594,9 +7609,9 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 <div style="grid-column:span 2"><label>Weitere DNS-Namen <span class="mut">(einer pro Zeile)</span></label><textarea name="fqdns" rows="3" class="mono" style="width:100%"></textarea></div>
 <div><label>Domain</label><input name="domain" placeholder="{{ n.domain if n else '' }}"></div>
 <div><label>Funktion</label><input name="func" placeholder="z. B. Drucker Büro"></div>
-<div><div id="hsw"><label>Maschine (Verknüpfung) <span class="mut" style="cursor:help" title="Verbindet diese IP mit einer Maschine aus der Maschinenliste (die Ansible-UI verwaltet und patcht).">&#9432;</span></label><select name="host"><option value="">– keine –</option>{% for h in hostlist %}{% if loop.changed(h.net) %}{% if not loop.first %}</optgroup>{% endif %}<optgroup label="{{ h.net }}">{% endif %}<option value="{{ h.name }}">{{ h.disp }}{% if h.ip %} · {{ h.ip }}{% endif %}</option>{% if loop.last %}</optgroup>{% endif %}{% endfor %}</select>
+<div id="hcell" style="grid-column:1 / -1"><div id="hsw"><label>Maschine (Verknüpfung) <span class="mut" style="cursor:help" title="Verbindet diese IP mit einer Maschine aus der Maschinenliste (die Ansible-UI verwaltet und patcht).">&#9432;</span></label><select name="host"><option value="">– keine –</option>{% for h in hostlist %}{% if loop.changed(h.net) %}{% if not loop.first %}</optgroup>{% endif %}<optgroup label="{{ h.net }}">{% endif %}<option value="{{ h.name }}">{{ h.disp }}{% if h.ip %} · {{ h.ip }}{% endif %}</option>{% if loop.last %}</optgroup>{% endif %}{% endfor %}</select>
 <div class="small mut" style="margin-top:4px">Gehört diese IP zu einer Maschine aus der <a href="/">Maschinenliste</a> (die Ansible-UI patcht), hier auswählen: Dann kommt das Betriebssystem aus deren Device-Infos, die IP erscheint auf der Seite der Maschine, und eine IP-Änderung hier (Typ Statisch oder DHCP-Statisch) wird ins Adressfeld der Maschine übernommen. Für Drucker, Handys usw. „– keine –“ lassen. Teilen sich mehrere Maschinen diese IP: Typ „virtuell“ wählen, dann lassen sich mehrere anhaken.</div></div>
-<div id="vhw" style="display:none"><label>Maschinen, die sich diese IP teilen</label><div style="max-height:190px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:4px 8px">{% for h in hostlist %}<label class="plain" style="display:block;margin:2px 0"><input type="checkbox" name="vhosts" value="{{ h.name }}"> {{ h.disp }} <span class="mut small">{{ h.ip }} · {{ h.net }}</span></label>{% else %}<span class="mut small">keine Maschinen</span>{% endfor %}</div>
+<div id="vhw" style="display:none"><label>Maschinen, die sich diese IP teilen</label><div style="max-height:260px;overflow:auto;border:1px solid var(--line);border-radius:6px;padding:4px 8px;display:grid;grid-template-columns:repeat(auto-fill,minmax(330px,1fr));gap:0 16px">{% for h in hostlist %}<label class="plain" style="display:block;margin:2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis" title="{{ h.disp }} · {{ h.ip }} · {{ h.net }}"><input type="checkbox" name="vhosts" value="{{ h.name }}"> {{ h.disp }} <span class="mut small">{{ h.ip }} · {{ h.net }}</span></label>{% else %}<span class="mut small">keine Maschinen</span>{% endfor %}</div>
 <div class="small mut" style="margin-top:4px">Virtuelle IP (z. B. Cluster-IP, Keepalived/VRRP, Load-Balancer), die zwischen den angehakten Maschinen wandert. Sie wird <b>nicht</b> in die Adressen der Maschinen eingetragen, erscheint aber auf deren Seiten.</div></div></div>
 </div><label>Notiz</label><input name="note">
 <div class="hint" id="edh">Mit verknüpfter Maschine und Typ „fest“ / „DHCP-Reservierung“ wird eine neue oder geänderte IP auch in die Adressen der Maschine eingetragen.</div>
@@ -7620,7 +7635,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 <div class="pauto" style="grid-column:span 2"><label>DHCP-Pool <span class="mut">· kommt von der DHCP-Quelle</span></label><div id="ndpool" class="mono" style="padding:8px 0"></div></div>
 <div><label>VLAN <span class="mut">(optional, nur zur Info)</span></label><input name="vlan" placeholder="z. B. 20"></div>
 <div id="ndmain"><label>Haupt-DNS-Quelle <span class="mut">(ihr Name gilt bei Abweichungen)</span></label><select name="dns_main"></select></div>
-<div><label>Standort</label><select name="location"><option value="">– kein Standort –</option>{% for l in lnames %}<option>{{ l }}</option>{% endfor %}</select><div class="small mut" id="ndloc"></div></div></div>
+<div><label>Standort</label><select name="location" onchange="var i=this.form.elements.location_new;i.style.display=this.value=='__neu'?'':'none';if(this.value=='__neu')i.focus()"><option value="">– kein Standort –</option>{% for l in lnames %}<option>{{ l }}</option>{% endfor %}<option value="__neu">+ neuer Standort …</option></select><input name="location_new" maxlength="40" placeholder="Name des neuen Standorts, z. B. Büro Wien" style="display:none;margin-top:6px" title="wird beim Speichern angelegt – Netz-Präfixe usw. kannst du später unter Standorte ergänzen"><div class="small mut" id="ndloc"></div></div></div>
 <div id="ncalc" class="ni small" style="margin-top:10px"></div><label>Notiz</label><input name="note">
 <label class="plain" style="display:block;margin-top:8px"><input type="checkbox" name="scan" value="1" id="ndscan"> nach dem Speichern das Netz scannen (Namen, MAC, dynamisch/statisch eintragen)</label>
 <div class="hint">Dynamisch = Adresse im DHCP-Pool, statisch = außerhalb. Den Pool findest du im Router bzw. DHCP-Server.</div>
@@ -7648,7 +7663,7 @@ function netDlg(n){var sm=NF.elements.dns_main,dv=n.dnsv||{},ks=Object.keys(dv);
  ks.forEach(function(k){var o=document.createElement('option');o.value=k;o.textContent=dv[k].name+(dv[k].type=='ad'?' (Active Directory)':' (Firewall / Router)');sm.appendChild(o)});
  document.getElementById('ndmain').style.display=ks.length>1?'':'none';['id','name','cidr','domain','gateway','dns','dhcp_from','dhcp_to','vlan','note','location','dns_main'].forEach(function(k){NF.elements[k].value=n[k]||''});calc(n.cidr||'');
  if(!n.id&&NPLOC&&NPLOC!='-')NF.elements.location.value=NPLOC;
- if(!n.id&&!NPLOC)NF.elements.location.value='';document.getElementById('ndloc').textContent='';
+ if(!n.id&&!NPLOC)NF.elements.location.value='';NF.elements.location_new.value='';NF.elements.location_new.style.display='none';document.getElementById('ndloc').textContent='';
  var auto=(n.pools||[]).length>0&&!n.dhcp_from;NF.querySelectorAll('.pman').forEach(function(x){x.style.display=auto?'none':''});NF.querySelectorAll('.pauto').forEach(function(x){x.style.display=auto?'':'none'});
  document.getElementById('ndpool').textContent=(n.pools||[]).map(function(p){return p[0]+' – '+p[1]}).join(', ');
  document.getElementById('nddel').style.display=n.id?'':'none';document.getElementById('ndscan').checked=!n.id;document.getElementById('ndt').textContent=n.id?'Netz bearbeiten':'Neues Netz';nd.showModal()}
