@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.14"
+__version__ = "1.4.15"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -7484,7 +7484,7 @@ tr.conf td{box-shadow:inset 0 1px 0 var(--err),inset 0 -1px 0 var(--err)}tr.sel 
 .hg{display:inline-block;width:0}.hg.on{width:auto;margin-right:4px;animation:hgr 1.6s linear infinite}@keyframes hgr{0%,40%{transform:rotate(0)}50%,90%{transform:rotate(180deg)}100%{transform:rotate(180deg)}}
 .netbtn{display:inline-flex;flex-direction:column;line-height:1.2}.netbtn small{font-size:11px;opacity:.8}
 /* eine feste Breite für die ganze Seite – bei jedem Netz und Standort gleich, zentriert */
-body main{max-width:2400px}table.ipt{width:100%;table-layout:fixed}table.ipt tr:first-child th:nth-child(1){width:44px}table.ipt tr:first-child th:nth-child(2){width:14px}table.ipt tr:first-child th:nth-child(3){width:175px}table.ipt tr:first-child th:nth-child(4){width:210px}table.ipt tr:first-child th:nth-child(5){width:150px}table.ipt tr:first-child th:nth-child(6){width:210px}table.ipt tr:first-child th:nth-child(7){width:130px}table.ipt tr:first-child th:nth-child(8){width:150px}table.ipt tr:first-child th:nth-child(9){width:140px}table.ipt tr:first-child th:nth-child(10){width:230px}table.ipt tr:first-child th:nth-child(11){width:380px}table.ipt tr:first-child th:nth-child(12){width:190px}table.ipt tr:first-child th:nth-child(14){width:120px}table.ipt td:nth-child(5),table.ipt td:nth-child(9),table.ipt td:nth-child(10){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td:nth-child(6),table.ipt td:nth-child(7),table.ipt td:nth-child(8){overflow-wrap:anywhere}table.ipt th{white-space:nowrap}table.ipt td.pcell{width:380px;min-width:380px;max-width:380px}table.ipt td.hn,table.ipt td.mach{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td.hn{width:210px;min-width:210px;max-width:210px}table.ipt td.mach{width:190px;min-width:190px;max-width:190px}td.pcell.pfold{white-space:nowrap;overflow:hidden}td.pcell.popen{white-space:normal}td.pcell .px{display:none}td.pcell.popen .px{display:inline-block}.tag.pmore{cursor:pointer;font-size:11px;margin:1px 3px 1px 0;background:var(--acc);color:#111}table.ipt td.note{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body main{max-width:2400px}table.ipt{width:100%;table-layout:fixed}table.ipt tr:first-child th:nth-child(1){width:2%}table.ipt tr:first-child th:nth-child(2){width:1.2%}table.ipt tr:first-child th:nth-child(3){width:7.5%}table.ipt tr:first-child th:nth-child(4){width:9%}table.ipt tr:first-child th:nth-child(5){width:7%}table.ipt tr:first-child th:nth-child(6){width:9%}table.ipt tr:first-child th:nth-child(7){width:5.5%}table.ipt tr:first-child th:nth-child(8){width:6.5%}table.ipt tr:first-child th:nth-child(9){width:6%}table.ipt tr:first-child th:nth-child(10){width:9.5%}table.ipt tr:first-child th:nth-child(11){width:16%}table.ipt tr:first-child th:nth-child(12){width:7.5%}table.ipt tr:first-child th:nth-child(14){width:5.5%}table.ipt td:nth-child(5),table.ipt td:nth-child(9),table.ipt td:nth-child(10){white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td:nth-child(6),table.ipt td:nth-child(7),table.ipt td:nth-child(8){overflow-wrap:anywhere}table.ipt th{white-space:nowrap}table.ipt td.hn,table.ipt td.mach{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}table.ipt td:last-child{overflow:hidden}td.pcell.pfold{white-space:nowrap;overflow:hidden}td.pcell.popen{white-space:normal}td.pcell .px{display:none}td.pcell.popen .px{display:inline-block}.tag.pmore{cursor:pointer;font-size:11px;margin:1px 3px 1px 0;background:var(--acc);color:#111}table.ipt td.note{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style>{% endblock %}{% block body %}
 <h1>IP-Netzplan</h1>
 {% if nlocs %}<div class="bar"><span class="mut small" style="width:70px">&#128205; Standort</span>
@@ -7524,7 +7524,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 </div>{% endif %}
 <div class="bar"><input id="q" placeholder="Suchen (Name, IP, MAC, Funktion …) – * und ? als Platzhalter" title="Suche mit Platzhaltern: * = beliebig viele Zeichen, ? = genau ein Zeichen – auch mehrfach, z. B. *5*. Beispiele: *.1 = nur Adressen, die auf .1 enden (nicht .15); 192.168.*.250; sophos* = Wörter, die mit sophos beginnen; *5* = alles mit einer 5. Ohne * wird der Text irgendwo im Eintrag gesucht. Groß/klein ist egal." style="max-width:320px" oninput="flt()"><span class="mut" style="cursor:help;margin:0 4px 0 -2px;font-size:15px" title="Suche mit Platzhaltern: * = beliebig viele Zeichen, ? = genau ein Zeichen – auch mehrfach, z. B. *5*. Beispiele: *.1 = nur Adressen, die auf .1 enden (nicht .15); 192.168.*.250; sophos* = Wörter, die mit sophos beginnen; *5* = alles mit einer 5. Ohne * wird der Text irgendwo im Eintrag gesucht. Groß/klein ist egal.">&#9432;</span>
 <select id="fm" style="width:auto" onchange="flt()"><option value="alle">alle Adressen</option><option value="belegt">nur belegte</option><option value="frei">nur freie</option><option value="warn">nur Konflikte / Platzhalter / geplant / unklar</option></select>
-<span class="lg small" title="anklicken = nur diese Art zeigen (mehrere möglich), nochmal = aus"><span data-k="k-fest k-unklar" style="background:#15301e" title="IP fest am Gerät eingetragen (außerhalb des DHCP-Pools)">Statisch</span><span data-k="k-dhcp" style="background:#123a36" title="feste Zuordnung (Reservierung) im DHCP-Server">DHCP-Statisch</span><span data-k="k-virtuell" style="background:#152a47">virtuell</span><span data-k="k-reserviert k-geplant" style="background:#3a3112">Platzhalter / geplant</span><span data-k="k-alt" style="background:#3d1616;text-decoration:line-through">außer Betrieb</span><span data-k="conf mdup" style="background:#4a1c1c">doppelt (IP / MAC)</span><span data-k="k-dynamisch" style="background:#2e2340" title="vom DHCP-Server aus dem Pool vergeben">DHCP-Dynamisch</span><span data-k="dhcp" data-free="1" style="background:#33231b">DHCP-Pool (frei)</span>
+<span class="lg small" title="anklicken = nur diese Art zeigen (mehrere möglich), nochmal = aus"><span data-k="k-virtuell" style="background:#152a47">virtuell</span><span data-k="k-reserviert k-geplant" style="background:#3a3112">Platzhalter / geplant</span><span data-k="k-alt" style="background:#3d1616;text-decoration:line-through">außer Betrieb</span><span data-k="conf mdup" style="background:#4a1c1c">doppelt (IP / MAC)</span><span data-k="k-fest k-unklar" style="background:#15301e" title="IP fest am Gerät eingetragen (außerhalb des DHCP-Pools)">Statisch</span><span data-k="k-dhcp" style="background:#123a36" title="feste Zuordnung (Reservierung) im DHCP-Server">DHCP-Statisch</span><span data-k="k-dynamisch" style="background:#2e2340" title="vom DHCP-Server aus dem Pool vergeben">DHCP-Dynamisch</span><span data-k="dhcp" data-free="1" style="background:#33231b">DHCP-Pool (frei)</span>
 {% if sc %}<span class="on">&#9679;</span> online beim letzten Scan{% endif %}</span></div>
 {% macro portcell(ip) %}{% set ps = ((sc or {}).get("ports") or {}).get(ip) or [] %}{% if sc and (ip in (sc.ping or []) or (sc.ping is not defined and ip in (sc.ips or []) and not ps)) %}<span class="tag pt" title="antwortet auf Ping (ICMP) beim letzten Scan">ICMP</span>{% endif %}{% set sv = ((sc or {}).get("svc") or {}).get(ip) or {} %}{% for pn in ps|sort %}<span class="tag pt" title="Port {{ pn }} offen beim letzten Scan">{{ ports.get(pn) or sv.get(pn|string) or '' }} <span class="mut">{{ pn }}</span></span>{% endfor %}{% endmacro %}<table class="ipt"><tr><th>#</th><th style="width:14px;padding:0"></th><th>IP</th><th>Hostname</th><th>MAC</th><th>DNS-Name</th><th>Domain</th><th>Funktion</th><th>Typ</th><th>Betriebssystem</th><th>Ports &amp; Dienste</th><th>Maschine</th><th>Notiz</th><th></th></tr>
 {% for t in table %}{% for e in t.entries %}<tr {% if loop.first %}id="ip-{{ t.ip }}"{% endif %} class="k-{{ e.kind }}{{ ' conf' if e.conflict }}{{ ' mdup' if e.macdup }}{{ ' tgt' if e.src == 'ziel' }}{{ ' sel' if t.ip == sel_ip }}" data-e='{{ e|tojson }}' onclick="entDlg(this)">
@@ -7543,7 +7543,7 @@ Maschinen aus der Maschinenliste erscheinen dann automatisch mit ihren Adressen.
 <div><label>IP-Adresse</label><input name="ip" required class="mono" placeholder="z. B. 192.168.0.15"></div>
 <div><label>Hostname</label><input name="name" placeholder="z. B. drucker-buero"></div>
 <div><label>Weitere Namen</label><input name="aliases" placeholder="z. B. printserver, scan-buero" title="mehrere mit Komma"></div>
-<div><label>Typ</label><select name="kind" onchange="kindChg()">{% for k, v in kinds.items() %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></div>
+<div><label>Typ</label><select name="kind" onchange="kindChg()">{% for k, v in kinds.items() if k != 'unklar' %}<option value="{{ k }}">{{ v }}</option>{% endfor %}</select></div>
 <div id="nipw"><label>Neue IP (geplant)</label><input name="new_ip" class="mono" placeholder="Ziel-Adresse der Änderung"></div>
 <div><label>MAC-Adresse</label><div style="display:flex;gap:6px"><input name="mac" class="mono" placeholder="AA:BB:CC:DD:EE:FF"><button type="button" onclick="rndMac()" title="zufällige, lokal verwaltete MAC (02:…) erzeugen">zufällig</button></div>
 <label class="plain" style="font-size:12px"><input type="checkbox" name="mac_fake" value="1"> fiktive MAC (Platzhalter / Zufalls-MAC)</label></div>
@@ -7588,7 +7588,7 @@ var EF=document.querySelector('#ed form'),NF=document.querySelector('#nd form');
 function entDlg(tr){var e=tr&&tr.dataset.e?JSON.parse(tr.dataset.e):{ip:tr?tr.dataset.ip:'',kind:'fest'};
  if(e.src=='ziel')e=Object.assign({},e,{ip:e.from_ip});
  ['id','ip','name','mac','dns','domain','func','new_ip','host','note'].forEach(function(k){EF.elements[k].value=e[k]||''});EF.elements.aliases.value=(e.aliases||[]).join(', ');EF.elements.fqdns.value=(e.fqdns||[]).join(String.fromCharCode(10));
- EF.elements.kind.value=e.kind||'fest';EF.querySelectorAll('input[name=vhosts]').forEach(function(c){c.checked=(e.vhosts||[]).indexOf(c.value)>=0||(e.kind=='virtuell'&&c.value==e.host&&!(e.vhosts||[]).length)});EF.elements.orig_ip.value=e.ip||'';EF.elements.mac_fake.checked=!!e.mac_fake;
+ EF.elements.kind.value=(e.kind&&e.kind!=='unklar')?e.kind:'fest';EF.querySelectorAll('input[name=vhosts]').forEach(function(c){c.checked=(e.vhosts||[]).indexOf(c.value)>=0||(e.kind=='virtuell'&&c.value==e.host&&!(e.vhosts||[]).length)});EF.elements.orig_ip.value=e.ip||'';EF.elements.mac_fake.checked=!!e.mac_fake;
  document.getElementById('eddel').style.display=e.id?'':'none';
  document.getElementById('edt').textContent=e.id?'Eintrag bearbeiten':(e.host?'Adresse von '+(e.hdisp||e.host)+' (aus der Maschine)':'Neuer Eintrag');
  kindChg();ed.showModal()}
@@ -7615,6 +7615,7 @@ var NPLOC={{ loc|tojson }};
 function pfold(c){var t=[].slice.call(c.querySelectorAll('.tag.pt')),m=c.querySelector('.pmore');if(m)m.remove();c.classList.remove('popen');
  // eingeklappt: nur so viele, wie mit „+n“ in eine Zeile passen (geschaetzte Breite, auch fuer ausgeblendete Zeilen), hoechstens 5
  var w=t.map(function(x){return x.textContent.replace(/\\s+/g,' ').trim().length*6.3+17}),W=362,n=Math.min(5,t.length),fit=function(){var s=0;for(var i=0;i<n;i++)s+=w[i];return s+(n<t.length?34:0)<=W};
+ var th=document.querySelector('table.ipt tr:first-child th:nth-child(11)');if(th&&th.clientWidth)W=th.clientWidth-20;
  while(n>1&&!fit())n--;t.forEach(function(x,i){x.classList.toggle('px',i>=n)});c.classList.add('pfold');if(n>=t.length)return;
  var r=t.length-n,b=document.createElement('span');b.className='tag pmore';b.textContent='+'+r;b.title='weitere '+r+' Ports anzeigen';
  b.onclick=function(ev){ev.stopPropagation();var o=c.classList.toggle('popen');b.textContent=o?'weniger':'+'+r;b.title=o?'wieder einklappen':'weitere '+r+' Ports anzeigen'};c.appendChild(b)}
@@ -7726,7 +7727,25 @@ if SERVER:
         save("runs/index.json", _r)
 
 # naechtliche Update-Pruefung nur im Webserver-Prozess starten (nicht bei "import app" in Hilfsskripten)
+def migrate_unklar():
+    """Alte Eintraege „gefunden (statisch/dynamisch?)“ einstufen: im DHCP-Pool = dynamisch, sonst statisch."""
+    with LOCK:
+        d = load("ipplan.json", {})
+        nets, ch = d.get("nets", []), False
+        for e in d.get("entries", []):
+            if e.get("kind") == "unklar":
+                n = entry_net(e, nets)
+                e["kind"] = scan_kind(n, e["ip"]) if n else "fest"
+                ch = True
+        if ch:
+            save("ipplan.json", d)
+
+
 if SERVER:
+    try:
+        migrate_unklar()
+    except Exception as _ex:  # noqa: BLE001
+        print("migrate_unklar:", _ex, file=sys.stderr)
     threading.Thread(target=nightly_loop, daemon=True).start()
     threading.Thread(target=schedule_loop, daemon=True).start()
     threading.Thread(target=dhcp_sniff_loop, daemon=True).start()
