@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.7"
+__version__ = "1.4.9"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -3450,6 +3450,38 @@ def scan():
                 start(scan_job, ips, clean(f.get("targets"), 300))
             return redirect(url_for("scan"))
         sel = [ip for ip in f.getlist("sel") if valid_ip(ip)]
+        if (act or "").startswith("hide:"):  # Knopf in einer Zeile
+            sel, act = [act.split(":", 1)[1]] if valid_ip(act.split(":", 1)[1]) else [], "hide"
+        if act == "unhide":  # oben: Ausgewaehlte einblenden
+            with LOCK:
+                hid = load("scanhide.json", {})
+                n = sum(1 for ip in sel if hid.pop(ip, None) is not None)
+                save("scanhide.json", hid)
+            if n:
+                flash(f"{n} Gerät(e) wieder eingeblendet.", "ok")
+            else:
+                flash("Bitte ausgeblendete Geräte anhaken (dazu „ausgeblendete anzeigen“ einschalten).", "err")
+            return redirect(url_for("scan"))
+        if act == "hide" or (act or "").startswith("unhide:"):
+            with LOCK:
+                hid = load("scanhide.json", {})
+                if act == "hide":
+                    found = {x["ip"]: x for x in st.get("hosts", [])}
+                    for ip in sel:
+                        x = found.get(ip, {})
+                        hid[ip] = {"time": now(), "sig": scan_sig(x)}
+                    st["sel"] = [ip for ip in st.get("sel") or [] if ip not in sel]
+                    msg = f"{len(sel)} Gerät(e) ausgeblendet – über „ausgeblendete anzeigen“ jederzeit wieder sichtbar."
+                else:
+                    hid.pop(act.split(":", 1)[1], None)
+                    msg = ""
+                save("scanhide.json", hid)
+            scan_save()
+            if act == "hide" and not sel:
+                flash("Bitte mindestens ein Gerät auswählen (Häkchen links).", "err")
+            elif msg:
+                flash(msg, "ok")
+            return redirect(url_for("scan"))
         cands = [scan_cand(ip, f) for ip in sel]
         with LOCK:  # Auswahl und Einstellungen merken (bleiben nach dem Neuladen erhalten)
             for ip in {x["ip"] for x in st.get("hosts", [])}:
@@ -3502,12 +3534,20 @@ def scan():
     for h in hosts():
         for a in addr_list(h):
             hmap.setdefault(a, {"name": h["name"], "disp": display_name(h)})
-    rows = []
+    rows, hid = [], load("scanhide.json", {})
     for x in st.get("hosts", []):
+        h = hid.get(x["ip"])
+        new = sorted(set(x.get("ports") or []) - set((h or {}).get("sig") or [])) if h else []
         rows.append(dict(x, known=hmap.get(x["ip"]), suggest=(x.get("dns") or "").split(".")[0] or x.get("nb", ""),
-                         loc=guess_location({"address": x["ip"], "name": x.get("dns", "")})))
+                         loc=guess_location({"address": x["ip"], "name": x.get("dns", "")}),
+                         hidden=bool(h) and not new, hid_new=new, hid_time=(h or {}).get("time", "")))
     return render_template("scan.html", st=st, rows=rows, suggest=scan_suggest(), ports=SCAN_PORTS,
-                           profiles=profiles_data(), locs=loc_names())
+                           profiles=profiles_data(), locs=loc_names(), n_hidden=sum(1 for r in rows if r["hidden"] and not r["known"]))
+
+
+def scan_sig(x):
+    """Was beim Ausblenden offen war – kommt spaeter ein neuer Port dazu, erscheint das Geraet wieder."""
+    return sorted(x.get("ports") or [])
 
 
 @app.get("/scan/status")
@@ -7125,33 +7165,39 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 {% if rows and not st.running %}
 <form method="post" id="sf"><input type="hidden" name="csrf" value="{{csrf}}">
 <div class="bar"><label class="plain"><input type="checkbox" id="hk" checked onchange="flt()"> bekannte ausblenden</label>
-<label class="plain"><input type="checkbox" id="om" onchange="flt()"> nur mit SSH / WinRM</label><span style="flex:1"></span>
+<label class="plain"><input type="checkbox" id="om" onchange="flt()"> nur mit SSH / WinRM</label>
+<label class="plain" title="Geräte, die du mit „ausblenden“ weggelegt hast"><input type="checkbox" id="sh" onchange="flt()"> ausgeblendete anzeigen ({{ n_hidden }})</label>
+<button name="act" value="hide" class="small hidb" title="alle links angehakten Geräte ausblenden – z. B. Handys, Fernseher, Drucker">&#128065; Ausgewählte ausblenden</button>
+<button name="act" value="unhide" class="small unhb" title="alle links angehakten ausgeblendeten Geräte wieder in der Liste anzeigen">&#128065; Ausgewählte einblenden</button><span style="flex:1"></span>
 <span class="mut small">Für ausgewählte setzen:</span><select id="bg" style="width:auto"><option value="">Gruppe …</option>{% for g in groups %}<option>{{ g }}</option>{% endfor %}</select>
 <select id="bp" style="width:auto"><option value="-">Profil …</option><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}">{{ pr.name }} ({{ pr.type }})</option>{% endfor %}</select>
 <select id="bl" style="width:auto"><option value="">Standort …</option>{% for l in locs %}<option>{{ l }}</option>{% endfor %}</select><button type="button" onclick="bulk()">setzen</button></div>
-<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th>Gefunden</th><th>Name</th><th>Gruppe</th><th>Zugangsprofil</th><th>Benutzer</th><th>Standort</th><th>Verbindungstest</th></tr>
+<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th>Gefunden</th><th>Name</th><th>Gruppe</th><th>Zugangsprofil</th><th>Benutzer</th><th>Standort</th><th>Verbindungstest</th><th>Ausblenden</th></tr>
 {% for x in rows %}{% set c = st.choice.get(x.ip, {}) %}{% set t = st.tests.get(x.ip) %}
-<tr class="{{ 'known' if x.known }}{{ ' mgmt' if (22 in x.ports or 5985 in x.ports or 5986 in x.ports) }}">
+<tr class="{{ 'known' if x.known }}{{ ' mgmt' if (22 in x.ports or 5985 in x.ports or 5986 in x.ports) }}{{ ' hid' if x.hidden and not x.known }}">
 <td>{% if not x.known %}<input type="checkbox" name="sel" value="{{ x.ip }}" {{ 'checked' if x.ip in (st.sel or []) }}>{% endif %}</td>
-<td class="mono">{{ x.ip }}{% if x.mac %}<div class="small mut">{{ x.mac }}</div>{% endif %}</td>
+<td class="mono">{{ x.ip }}{% if x.mac %}<div class="small mut">{{ x.mac }}</div>{% endif %}{% if x.hid_new %}<div class="small st-warn" title="war ausgeblendet (seit {{ x.hid_time }}) – jetzt ist mehr offen">wieder da: neu {% for pn in x.hid_new %}{{ ports.get(pn, pn) }}{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}</td>
 <td class="small">{% for pn in x.ports %}<span class="tag p">{{ ports[pn] }}</span>{% endfor %}{% if x.ping %}<span class="tag p">Ping</span>{% endif %}{% if x.dns %}<div class="mut">{{ x.dns }}</div>{% endif %}</td>
-{% if x.known %}<td colspan="6"><a href="/maschine/{{ x.known.name }}">{{ x.known.disp }}</a> <span class="mut small">– schon in der Maschinenliste</span></td>
+{% if x.known %}<td colspan="7"><a href="/maschine/{{ x.known.name }}">{{ x.known.disp }}</a> <span class="mut small">– schon in der Maschinenliste</span></td>
 {% else %}<td><input name="n_{{ x.ip }}" value="{{ c.name or x.suggest }}" placeholder="{{ x.ip }}" style="min-width:150px"></td>
 <td><select name="g_{{ x.ip }}" onchange="pf(this)" style="width:auto">{% for g in groups %}<option {{ 'selected' if (c.group or x.guess or 'linux') == g }}>{{ g }}</option>{% endfor %}</select>{% if not c.group and not x.guess %}<div class="small st-warn">geraten</div>{% endif %}</td>
 <td><select name="p_{{ x.ip }}" style="width:auto;max-width:220px"><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}" {{ 'selected' if c.profile == pr.id }}>{{ pr.name }}</option>{% endfor %}</select></td>
 <td><input name="u_{{ x.ip }}" value="{{ c.user }}" placeholder="aus Profil" style="width:110px"></td>
 <td><select name="l_{{ x.ip }}" style="width:auto">{% for l in locs %}<option {{ 'selected' if (c.location or x.loc) == l }}>{{ l }}</option>{% endfor %}</select></td>
-<td class="small" id="t-{{ x.ip|replace('.', '-') }}" style="max-width:320px">{% if t %}{% if t.state == 'ok' %}<span class="st-ok">&#10004; {{ t.msg }}</span>{% elif t.state == 'laeuft' %}<span class="st-run"><span class="spin">&#10227;</span> teste …</span>{% else %}<span class="st-err">&#10007; {{ t.msg }}</span>{% endif %} <span class="mut">{{ t.time }}</span>{% else %}<span class="mut">–</span>{% endif %}</td>{% endif %}</tr>
+<td class="small" id="t-{{ x.ip|replace('.', '-') }}" style="max-width:320px">{% if t %}{% if t.state == 'ok' %}<span class="st-ok">&#10004; {{ t.msg }}</span>{% elif t.state == 'laeuft' %}<span class="st-run"><span class="spin">&#10227;</span> teste …</span>{% else %}<span class="st-err">&#10007; {{ t.msg }}</span>{% endif %} <span class="mut">{{ t.time }}</span>{% else %}<span class="mut">–</span>{% endif %}</td>
+<td>{% if x.hidden %}<button class="small unhb" name="act" value="unhide:{{ x.ip }}" title="ausgeblendet seit {{ x.hid_time }} – wieder in der Liste anzeigen">einblenden</button>{% else %}<button class="small hidb" name="act" value="hide:{{ x.ip }}" title="dieses Gerät ausblenden – bleibt auch bei späteren Scans weg, bis du es über „ausgeblendete anzeigen“ wieder einblendest">ausblenden</button>{% endif %}</td>{% endif %}</tr>
 {% endfor %}</table>
 <p style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button name="act" value="test">&#128268; Verbindung testen</button> <button class="acc" name="act" value="add">+ Ausgewählte hinzufügen</button>
 <label class="plain"><input type="checkbox" name="after" value="1" checked> danach Info Device + Updates prüfen</label></p>
+<style>button.hidb{background:#3a2a12;border-color:var(--warn);color:var(--warn)}button.unhb{background:#15301d;border-color:var(--ok);color:var(--ok)}tr:hover button.hidb{opacity:1}</style>
 <div class="hint">„Verbindung testen“ meldet sich mit genau diesen Einstellungen per SSH bzw. WinRM an (Ansible-Ping) – die Geräte werden dafür nicht angelegt.
 Kein passendes Zugangsprofil? <a href="/profil/neu?typ=linux">Linux-Profil</a> / <a href="/profil/neu?typ=windows">Windows-Profil</a> anlegen.
 Den SSH-Schlüssel und die Vorbereitung der Maschinen (Firewall, WinRM) findest du unter <a href="/einstellungen">Einstellungen</a>.</div></form>{% endif %}
 <script>
-function flt(){var hk=document.getElementById('hk'),om=document.getElementById('om');if(!hk)return;
+function flt(){var hk=document.getElementById('hk'),om=document.getElementById('om'),sh=document.getElementById('sh');if(!hk)return;
  document.querySelectorAll('table.scan tr.known, table.scan tr:not(.known)').forEach(function(tr){if(!tr.querySelector('td'))return;
-  var hide=(hk.checked&&tr.classList.contains('known'))||(om.checked&&!tr.classList.contains('mgmt'));tr.style.display=hide?'none':''})}
+  var h=tr.classList.contains('hid'),hide=(hk.checked&&tr.classList.contains('known'))||(om.checked&&!tr.classList.contains('mgmt'))||(h&&!sh.checked);
+  tr.style.display=hide?'none':'';tr.querySelectorAll('td:not(:last-child)').forEach(function(td){td.style.opacity=h?'.55':''});var c=tr.querySelector('input[name=sel]');if(c&&hide)c.checked=false})}
 function pf(sel){var p=sel.closest('tr').querySelector('select[name^=p_]');if(!p)return;
  p.querySelectorAll('option[data-t]').forEach(function(o){o.hidden=o.dataset.t!==sel.value});
  if(p.selectedOptions[0]&&p.selectedOptions[0].hidden)p.value=''}
