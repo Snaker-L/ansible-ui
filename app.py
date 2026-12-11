@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.9"
+__version__ = "1.4.10"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -7172,7 +7172,7 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 <span class="mut small">Für ausgewählte setzen:</span><select id="bg" style="width:auto"><option value="">Gruppe …</option>{% for g in groups %}<option>{{ g }}</option>{% endfor %}</select>
 <select id="bp" style="width:auto"><option value="-">Profil …</option><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}">{{ pr.name }} ({{ pr.type }})</option>{% endfor %}</select>
 <select id="bl" style="width:auto"><option value="">Standort …</option>{% for l in locs %}<option>{{ l }}</option>{% endfor %}</select><button type="button" onclick="bulk()">setzen</button></div>
-<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th>Gefunden</th><th>Name</th><th>Gruppe</th><th>Zugangsprofil</th><th>Benutzer</th><th>Standort</th><th>Verbindungstest</th><th>Ausblenden</th></tr>
+<table class="scan"><tr><th><input type="checkbox" onclick="document.querySelectorAll('tr:not([style*=none]) input[name=sel]').forEach(function(c){c.checked=this.checked},this)"></th><th>IP</th><th>Gefunden</th><th>Name</th><th>Gruppe</th><th title="Womit sich Ansible anmeldet: Benutzer und Passwort bzw. SSH-Schlüssel. „Standard der Gruppe“ = das Standardprofil von linux bzw. windows (Einstellungen → Zugangsprofile).">Zugangsprofil <span class="mut">&#9432;</span></th><th title="Anmeldename für SSH bzw. WinRM. Leer = der Benutzer aus dem Zugangsprofil (bei „Standard der Gruppe“ das Standardprofil von linux bzw. windows). Nur ausfüllen, wenn sich an diesem Gerät ein anderer Benutzer anmelden soll, z. B. pi – Passwort bzw. Schlüssel kommen weiter aus dem Profil.">Benutzer <span class="mut">&#9432;</span></th><th>Standort</th><th>Verbindungstest</th><th>Ausblenden</th></tr>
 {% for x in rows %}{% set c = st.choice.get(x.ip, {}) %}{% set t = st.tests.get(x.ip) %}
 <tr class="{{ 'known' if x.known }}{{ ' mgmt' if (22 in x.ports or 5985 in x.ports or 5986 in x.ports) }}{{ ' hid' if x.hidden and not x.known }}">
 <td>{% if not x.known %}<input type="checkbox" name="sel" value="{{ x.ip }}" {{ 'checked' if x.ip in (st.sel or []) }}>{% endif %}</td>
@@ -7182,7 +7182,7 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 {% else %}<td><input name="n_{{ x.ip }}" value="{{ c.name or x.suggest }}" placeholder="{{ x.ip }}" style="min-width:150px"></td>
 <td><select name="g_{{ x.ip }}" onchange="pf(this)" style="width:auto">{% for g in groups %}<option {{ 'selected' if (c.group or x.guess or 'linux') == g }}>{{ g }}</option>{% endfor %}</select>{% if not c.group and not x.guess %}<div class="small st-warn">geraten</div>{% endif %}</td>
 <td><select name="p_{{ x.ip }}" style="width:auto;max-width:220px"><option value="">Standard der Gruppe</option>{% for pr in profiles.profiles %}<option value="{{ pr.id }}" data-t="{{ pr.type }}" {{ 'selected' if c.profile == pr.id }}>{{ pr.name }}</option>{% endfor %}</select></td>
-<td><input name="u_{{ x.ip }}" value="{{ c.user }}" placeholder="aus Profil" style="width:110px"></td>
+<td><input name="u_{{ x.ip }}" value="{{ c.user }}" placeholder="aus Profil" style="width:110px" title="Anmeldename für SSH bzw. WinRM. Leer = der Benutzer aus dem Zugangsprofil (bei „Standard der Gruppe“ das Standardprofil von linux bzw. windows). Nur ausfüllen, wenn sich an diesem Gerät ein anderer Benutzer anmelden soll, z. B. pi – Passwort bzw. Schlüssel kommen weiter aus dem Profil."></td>
 <td><select name="l_{{ x.ip }}" style="width:auto">{% for l in locs %}<option {{ 'selected' if (c.location or x.loc) == l }}>{{ l }}</option>{% endfor %}</select></td>
 <td class="small" id="t-{{ x.ip|replace('.', '-') }}" style="max-width:320px">{% if t %}{% if t.state == 'ok' %}<span class="st-ok">&#10004; {{ t.msg }}</span>{% elif t.state == 'laeuft' %}<span class="st-run"><span class="spin">&#10227;</span> teste …</span>{% else %}<span class="st-err">&#10007; {{ t.msg }}</span>{% endif %} <span class="mut">{{ t.time }}</span>{% else %}<span class="mut">–</span>{% endif %}</td>
 <td>{% if x.hidden %}<button class="small unhb" name="act" value="unhide:{{ x.ip }}" title="ausgeblendet seit {{ x.hid_time }} – wieder in der Liste anzeigen">einblenden</button>{% else %}<button class="small hidb" name="act" value="hide:{{ x.ip }}" title="dieses Gerät ausblenden – bleibt auch bei späteren Scans weg, bis du es über „ausgeblendete anzeigen“ wieder einblendest">ausblenden</button>{% endif %}</td>{% endif %}</tr>
@@ -7190,7 +7190,8 @@ Gesucht wird über die Ports {{ ports.values()|join(', ') }} und per Ping. Gerä
 <p style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button name="act" value="test">&#128268; Verbindung testen</button> <button class="acc" name="act" value="add">+ Ausgewählte hinzufügen</button>
 <label class="plain"><input type="checkbox" name="after" value="1" checked> danach Info Device + Updates prüfen</label></p>
 <style>button.hidb{background:#3a2a12;border-color:var(--warn);color:var(--warn)}button.unhb{background:#15301d;border-color:var(--ok);color:var(--ok)}tr:hover button.hidb{opacity:1}</style>
-<div class="hint">„Verbindung testen“ meldet sich mit genau diesen Einstellungen per SSH bzw. WinRM an (Ansible-Ping) – die Geräte werden dafür nicht angelegt.
+<div class="hint"><b>Zugangsprofil / Benutzer:</b> Das Zugangsprofil legt fest, womit sich Ansible anmeldet (Benutzer und Passwort bzw. SSH-Schlüssel). „Benutzer“ leer lassen = Benutzer aus dem Profil; nur ausfüllen, wenn sich an diesem einen Gerät ein anderer Benutzer anmelden soll (z. B. pi) – Passwort bzw. Schlüssel kommen trotzdem aus dem Profil.<br>
+„Verbindung testen“ meldet sich mit genau diesen Einstellungen per SSH bzw. WinRM an (Ansible-Ping) – die Geräte werden dafür nicht angelegt.
 Kein passendes Zugangsprofil? <a href="/profil/neu?typ=linux">Linux-Profil</a> / <a href="/profil/neu?typ=windows">Windows-Profil</a> anlegen.
 Den SSH-Schlüssel und die Vorbereitung der Maschinen (Firewall, WinRM) findest du unter <a href="/einstellungen">Einstellungen</a>.</div></form>{% endif %}
 <script>
