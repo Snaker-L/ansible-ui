@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.18"
+__version__ = "1.4.19"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -6363,6 +6363,12 @@ def dhcp_sync_job():
         DHCP_STATE["running"] = False
 
 
+@app.get("/netzplan/dhcp/status")
+@admin_required
+def dhcp_status():
+    return {"running": bool(DHCP_STATE.get("running"))}
+
+
 @app.route("/netzplan/dhcp", methods=["GET", "POST"])
 @admin_required
 def dhcp_sources():
@@ -6703,7 +6709,12 @@ input[type=checkbox],input[type=radio]{width:auto}
 document.querySelectorAll('input[type=password]').forEach(function(i){var w=document.createElement('span');w.className='pwr';i.parentNode.insertBefore(w,i);w.appendChild(i);
 var b=document.createElement('button');b.type='button';b.className='eye';b.tabIndex=-1;b.textContent='👁';b.title='Passwort anzeigen';
 b.onclick=function(){var v=i.type==='password';i.type=v?'text':'password';b.textContent=v?'🙈':'👁';b.title=v?'Passwort verbergen':'Passwort anzeigen';i.focus()};w.appendChild(b)});
-</script></body></html>"""
+</script><script>/* Quellen-Filter in Netzlisten: nach dem Neuladen wieder anwenden (der Browser stellt nur die Auswahl wieder her) */
+(function(){function go(){document.querySelectorAll('select.nsf').forEach(function(sel,i){var k='nsf:'+location.pathname+location.search+':'+i;
+ try{var v=sessionStorage.getItem(k);if(v!==null)sel.value=v}catch(e){}
+ if(!sel.dataset.nsfOn){sel.dataset.nsfOn=1;sel.addEventListener('change',function(){try{sessionStorage.setItem(k,sel.value)}catch(e){}})}
+ if(sel.onchange)sel.onchange()})}
+ window.addEventListener('load',go);window.addEventListener('pageshow',go)})();</script></body></html>"""
 
 LOGIN = """{% extends "base.html" %}{% block title %}Anmelden{% endblock %}{% block body %}
 <div class="card" style="max-width:360px;margin:80px auto"><h1>Ansible-UI</h1>
@@ -7412,11 +7423,14 @@ function adTest(b){var f=b.form,r=document.getElementById('adres');r.innerHTML='
 </script>{% endif %}{% endblock %}"""
 
 DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
-{% block head %}{% if running %}<meta http-equiv="refresh" content="4">{% endif %}<style>.mono{font-family:ui-monospace,Consolas,monospace;white-space:nowrap}</style>{% endblock %}{% block body %}
+{% block head %}<style>.mono{font-family:ui-monospace,Consolas,monospace;white-space:nowrap}</style>{% endblock %}{% block body %}
 <h1>DHCP-Quellen <span class="mut small">– woher der Netzplan weiß, was dynamisch und was statisch ist</span></h1>
 <div class="bar"><a class="btn" href="/netzplan">&#8592; Netzplan</a><a class="btn acc" href="/netzplan/dhcp?edit=neu">+ DHCP-Quelle</a>
 <form class="inl" method="post"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="act" value="sync"><button {{ 'disabled' if running or not srcs }}>{% if running %}<span class="spin">&#10227;</span> Abgleich läuft …{% else %}&#8635; Jetzt abgleichen{% endif %}</button></form>
-<span class="mut small">{% if dhcp_last %}letzter Abgleich {{ dhcp_last }} · {% endif %}läuft auch bei jedem Netz-Scan automatisch mit</span></div>
+<span class="mut small">{% if dhcp_last %}letzter Abgleich {{ dhcp_last }} · {% endif %}läuft auch bei jedem Netz-Scan automatisch mit</span>
+<a class="btn small" id="syncdone" href="/netzplan/dhcp" style="display:none;border-color:var(--ok);color:var(--ok)" title="Deine Eingaben unten werden nicht automatisch verworfen – erst speichern, dann neu laden">&#10004; Abgleich fertig – Ergebnis anzeigen</a></div>
+{% if running %}<script>(function p(){fetch('/netzplan/dhcp/status').then(function(r){return r.json()}).then(function(s){if(s.running)return setTimeout(p,4000);
+ if(document.getElementById('dsedit'))document.getElementById('syncdone').style.display='';else location.reload()}).catch(function(){setTimeout(p,8000)})})();</script>{% endif %}
 <div class="card small" style="margin-bottom:12px">&#128066; <b>DHCP mithören</b> – Geräte senden bei der Adress-Anfrage ihren Namen als Rundruf ins Netz; Ansible-UI hört nur zu und trägt die Namen bei dynamischen Geräten ein (&#128066; in der Spalte Hostname).
 {% if sniff.state == 'an' %}<span class="st-ok">läuft seit {{ sniff.since }}</span> · {{ sniff_n }} Geräte bekannt{% if sniff.count %} · {{ sniff.count }} Anfragen gehört, zuletzt {{ sniff.last }}{% else %}<div class="mut">Seit dem Start noch nichts gehört. Neue Namen kommen, wenn sich ein Gerät neu verbindet (WLAN, Neustart). Kommt dauerhaft nichts an: Der Container muss direkt im Netz hängen (<code>network_mode: host</code> oder macvlan) – hinter dem Docker-NAT oder unter Docker Desktop kommen keine Rundrufe an. Gehört wird nur das Netz, in dem der Container steckt.</div>{% endif %}
 {% elif sniff.state == 'fehler' %}<span class="st-err">{{ sniff.error }}</span>{% else %}<span class="mut">aus</span>{% endif %}</div>
@@ -7426,7 +7440,7 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 <td><a class="btn" href="/netzplan/dhcp?edit={{ x.id }}">Bearbeiten</a></td></tr>{% endfor %}</table>
 {% elif not edit %}<div class="card">Noch keine DHCP-Quelle. Mit <b>+ DHCP-Quelle</b> den DHCP-Server anbinden – dann trägt der Netzplan Pools, Reservierungen (statisch) und vergebene Adressen (dynamisch) selbst ein.</div>{% endif %}
 {% if report and not running %}<div class="hint">Letzter Abgleich: {{ report|join(' · ') }}</div>{% endif %}
-{% if edit %}<div class="card" style="margin-top:14px"><h2 style="margin-top:0;color:var(--text)">{{ 'DHCP-Quelle bearbeiten' if edit.id else 'Neue DHCP-Quelle' }}</h2>
+{% if edit %}<div class="card" id="dsedit" style="margin-top:14px"><h2 style="margin-top:0;color:var(--text)">{{ 'DHCP-Quelle bearbeiten' if edit.id else 'Neue DHCP-Quelle' }}</h2>
 <form method="post" id="df"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="id" value="{{ edit.id or '' }}"><div class="grid">
 <div><label>Typ</label><select name="type" onchange="ty()">{% for k, v in types.items() %}<option value="{{ k }}" {{ 'selected' if edit.type == k }}>{{ v }}</option>{% endfor %}</select></div>
 <div><label>Name</label><input name="name" value="{{ edit.name or '' }}" placeholder="z. B. Sophos Büro"></div>
