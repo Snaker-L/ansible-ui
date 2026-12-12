@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.19"
+__version__ = "1.4.20"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -6247,6 +6247,8 @@ def dhcp_sync():
                     "dynamic": sum(x["kind"] == "dynamic" for x in r["leases"]), "msg": r.get("note", "")}
             if r.get("ssh_ok") is not None:
                 last["ssh_ok"] = r["ssh_ok"]
+                prev = (s.get("last") or {}).get("ssh_ok_time")
+                last["ssh_ok_time"] = last["time"] if r["ssh_ok"] else prev
         except DhcpError as ex:
             last = {"time": now(), "ok": False, "msg": str(ex)[:400]}
         except Exception as ex:  # noqa: BLE001
@@ -7436,7 +7438,7 @@ DHCP_T = """{% extends "base.html" %}{% block title %}DHCP-Quellen{% endblock %}
 {% elif sniff.state == 'fehler' %}<span class="st-err">{{ sniff.error }}</span>{% else %}<span class="mut">aus</span>{% endif %}</div>
 {% if srcs %}<table><tr><th>Name</th><th>Typ</th><th>Ziel</th><th>Letzter Abgleich</th><th></th></tr>
 {% for x in srcs %}<tr{% if not x.enabled %} class="off"{% endif %}><td><b>{{ x.name }}</b><div class="small mut">für: {% if x.nets %}{{ x.nets|map('net_label')|join(', ') }}{% else %}alle Netze{% endif %}</div></td><td class="small">{{ types[x.type] }}</td><td class="mono small">{{ x.machine if x.type == 'machine' else x.host ~ ((':' ~ x.port) if x.port else '') }}</td>
-<td class="small">{% set l = x.last %}{% if not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span> · {{ l.pools }} Pool(s), {{ l.static }} Reservierung(en), {{ l.dynamic }} dynamisch{% if l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
+<td class="small">{% set l = x.last %}{% if not l %}<span class="mut">noch nie</span>{% elif l.ok %}<span class="st-ok">&#10004; {{ l.time }}</span> · {{ l.pools }} Pool(s), {{ l.static }} Reservierung(en), {{ l.dynamic }} dynamisch{% if l.ssh_ok is defined %}<div>{% if l.ssh_ok %}<span class="st-ok">&#10004; {{ l.time }}</span> · <span class="mut">{{ l.msg }}</span>{% else %}<span class="st-err">&#10007; {{ l.time }} · {{ l.msg }}</span>{% if l.ssh_ok_time %} <span class="mut">(zuletzt ok: {{ l.ssh_ok_time }})</span>{% endif %}{% endif %}</div>{% elif l.msg %}<div class="mut">{{ l.msg }}</div>{% endif %}{% else %}<span class="st-err">&#10007; {{ l.time }}: {{ l.msg }}</span>{% endif %}</td>
 <td><a class="btn" href="/netzplan/dhcp?edit={{ x.id }}">Bearbeiten</a></td></tr>{% endfor %}</table>
 {% elif not edit %}<div class="card">Noch keine DHCP-Quelle. Mit <b>+ DHCP-Quelle</b> den DHCP-Server anbinden – dann trägt der Netzplan Pools, Reservierungen (statisch) und vergebene Adressen (dynamisch) selbst ein.</div>{% endif %}
 {% if report and not running %}<div class="hint">Letzter Abgleich: {{ report|join(' · ') }}</div>{% endif %}
