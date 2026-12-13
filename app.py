@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.22"
+__version__ = "1.4.23"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -1417,6 +1417,16 @@ def rename_in_perms(kind, old, new):
                 u["perms"] = pm
             if changed:
                 save(fn, items, 0o600)
+    if kind == "host":  # Update-Optionen (Stufe/Nacheinander) mitnehmen
+        with LOCK:
+            d = load("updorder.json", {})
+            ho = d.get("hosts") or {}
+            if old in ho:
+                v = ho.pop(old)
+                if new:
+                    ho[new] = v
+                d["hosts"] = ho
+                save("updorder.json", d)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -1568,6 +1578,7 @@ def index():
                     what = {"updates": "Prüfung läuft", "ping": "Ping läuft", "facts": "Info Device läuft", "reboot": "Neustart läuft", "upgrade": "Upgrade läuft"}.get(x["kind"], "läuft")
                 r["run"] = {"id": x["id"], "what": what, "start": x["start"]}
                 break
+    uo = upd_opts()
     return render_template("index.html", rows=rows, grp=grp, loc=loc, stat=stat, counts=counts, scounts=scounts,
                            slabels=STATUS_LABELS, updf=updf, ucounts=ucounts, ulabels=UPD_LABELS, running=running, pbs=set(playbooks()),
                            n_check=sum(1 for r in rows if r.get("enabled", True) and r.get("address")),
@@ -1581,7 +1592,12 @@ def index():
                            plans=sorted([x for x in load("schedule.json", []) if is_admin()
                                          or set(x["names"]) <= {h["name"] for h in visible_hosts()}], key=lambda x: x["when"]),
                            now_min=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M"),
-                           disp={h["name"]: display_name(h) for h in hosts()})
+                           disp={h["name"]: display_name(h) for h in hosts()}, udisp=upd_disp(), updopt=uo,
+                           opt_rows=sorted([r for r in rows if r.get("enabled", True) and r.get("address")],
+                                           key=lambda r: (int(uo.get(r["name"], {}).get("st") or 1),
+                                                          (uo.get(r["name"], {}).get("seq") or "").lower(),
+                                                          uo.get(r["name"], {}).get("pos", 9999))),
+                           seqs=sorted({v["seq"] for v in uo.values() if v.get("seq")}, key=str.lower))
 
 
 STATUS_LABELS = {"ok": "erreichbar", "fehler": "Fehler", "unbekannt": "unbekannt", "inaktiv": "inaktiv"}
@@ -1801,8 +1817,198 @@ def launch_mass(kind, sel, label):
         title = f"{'Update Check' if kind == 'check' else 'Update'} {g} ({label}): {len(names)} Maschine(n)"
         rid = new_run("playbook", ",".join(names), title + (" (Probelauf)" if kind == "check" else ""), names)
         start(playbook_job, rid, pb, ",".join(names), kind == "check")
-        started.append(f"{g}: {len(names)}")
+        started.append(f"{g}: {len(names)} Maschine(n)")
     return started
+
+
+def upd_opts():
+    """Update-Optionen je Maschine: st = Stufe (kleinere zuerst), seq = Nacheinander-Gruppe, pos = Reihenfolge darin."""
+    return load("updorder.json", {}).get("hosts") or {}
+
+
+def upd_disp():
+    """Anzeigenamen; mehrfach vorkommende (z. B. je Standort ein Unifi-Controller) mit Standort dahinter."""
+    hl = hosts()
+    dd = {h["name"]: display_name(h) for h in hl}
+    cnt = {}
+    for v in dd.values():
+        cnt[v] = cnt.get(v, 0) + 1
+    return {h["name"]: dd[h["name"]] + (f" ({h['location']})" if cnt[dd[h["name"]]] > 1 and h.get("location") else "") for h in hl}
+
+
+def upd_plan(names):
+    """Ausgewaehlte Maschinen nach den Update-Optionen in Stufen: [{"par": [...], "seq": [[a, b], ...]}, ...].
+    par = gleichzeitig, jede seq-Liste streng nacheinander; die naechste Stufe erst, wenn die vorige ohne Fehler fertig ist."""
+    o = upd_opts()
+    idx = {n: i for i, n in enumerate(names)}
+
+    def stage(n):
+        try:
+            return max(1, int((o.get(n) or {}).get("st") or 1))
+        except (TypeError, ValueError):
+            return 1
+    out = []
+    for k in sorted({stage(n) for n in names}):
+        par, seqs = [], {}
+        for n in names:
+            if stage(n) == k:
+                g = ((o.get(n) or {}).get("seq") or "").strip().lower()
+                (seqs.setdefault(g, []) if g else par).append(n)
+        lanes = []
+        for ns in seqs.values():
+            ns.sort(key=lambda n: ((o.get(n) or {}).get("pos", 9999), idx[n]))
+            if len(ns) > 1:
+                lanes.append(ns)
+            else:
+                par += ns
+        out.append({"par": par, "seq": lanes})
+    return out
+
+
+def upd_plan_text(plan, disp, sep=" → "):
+    d = lambda n: disp.get(n, n)  # noqa: E731
+    return sep.join((f"Stufe {i}: " if len(plan) > 1 else "") + " + ".join([d(n) for n in s["par"]] + ["(" + " → ".join(d(n) for n in ln) + ")" for ln in s["seq"]])
+                    for i, s in enumerate(plan, 1))
+
+
+def launch_update(sel, label):
+    """Updates installieren unter Beachtung der Update-Optionen; ohne Stufen/Nacheinander wie bisher alles gleichzeitig."""
+    plan = upd_plan([h["name"] for h in sel])
+    if len(plan) <= 1 and not any(s["seq"] for s in plan):
+        return launch_mass("update", sel, label)
+    names = [n for s in plan for n in s["par"] + [x for ln in s["seq"] for x in ln]]
+    rid = new_run("playbook", ",".join(names), (f"Update in Stufen ({label}): " + upd_plan_text(plan, upd_disp()))[:200], names)
+    start(update_staged_job, rid, plan)
+    return [f"{len(names)} Maschine(n) in {len(plan)} Stufe(n)" + (" mit Nacheinander-Gruppen" if any(s["seq"] for s in plan) else "")]
+
+
+def update_staged_job(rid, plan):
+    """Update-Playbooks nach Plan (upd_plan): je Stufe die freien Maschinen gleichzeitig (Linux und Windows parallel),
+    jede Nacheinander-Gruppe einzeln hintereinander. Schlaegt etwas fehl, folgen die Abhaengigen (Rest der Gruppe,
+    alle spaeteren Stufen) nicht."""
+    inv = write_inventory()
+    hmap = {h["name"]: h for h in hosts()}
+    disp = upd_disp()
+    dn = lambda xs: ", ".join(disp.get(x, x) for x in xs)  # noqa: E731
+    pbs = set(playbooks())
+    wlock = threading.Lock()
+    good, ran, skipped = set(), [], []
+    try:
+        with open(p("runs", rid + ".log"), "w") as log:
+            def w(s):
+                with wlock:
+                    log.write(s)
+                    log.flush()
+
+            def run_one(g, ns, pre):
+                pb = f"updates-installieren-{g}.yml"
+                with wlock:
+                    ran.extend(ns)
+                if pb not in pbs:
+                    w("".join(f'{pre}fatal: [{n}] => {{"msg": "Playbook {pb} fehlt"}}\n' for n in ns))
+                    return set()
+                w(f"{pre}$ ansible-playbook {pb} --limit {','.join(ns)}   ({now()})\n")
+                buf = []
+                try:
+                    proc = subprocess.Popen(["ansible-playbook", "-i", inv, p("playbooks", pb), "--limit", ",".join(ns)],
+                                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                    killer = threading.Timer(7200, proc.kill)
+                    killer.start()
+                    for line in proc.stdout:
+                        buf.append(line)
+                        w(pre + line)
+                    proc.wait()
+                    killer.cancel()
+                except Exception as ex:  # noqa: BLE001
+                    w(f"{pre}✗ Fehler beim Starten von ansible-playbook: {ex}\n")
+                ok = {m[1] for m in RECAP_RE.finditer("".join(buf)) if m[3] == "0" and m[4] == "0"} & set(ns)
+                with wlock:
+                    good.update(ok)
+                return ok
+
+            def lane(ns, pre):
+                for j, n in enumerate(ns):
+                    if n not in run_one(hmap.get(n, {}).get("group", "linux"), [n], pre):
+                        if ns[j + 1:]:
+                            w(f"{pre}✗ {dn([n])} fehlgeschlagen – danach NICHT aktualisiert: {dn(ns[j + 1:])}\n")
+                            with wlock:
+                                skipped.extend(ns[j + 1:])
+                        return
+
+            w("Update in Stufen: " + upd_plan_text(plan, disp) + "\n")
+            stop = False
+            for i, s in enumerate(plan, 1):
+                names = s["par"] + [n for ln in s["seq"] for n in ln]
+                if stop:
+                    skipped.extend(names)
+                    continue
+                w(f"\n===== Stufe {i}/{len(plan)}: {dn(names)} – {now()} =====\n")
+                by_group = {}
+                for n in s["par"]:
+                    by_group.setdefault(hmap.get(n, {}).get("group", "linux"), []).append(n)
+                jobs = [(run_one, (g, ns, f"[{g}] ")) for g, ns in by_group.items()]
+                jobs += [(lane, (ln, f"[kette{k}] ")) for k, ln in enumerate(s["seq"], 1)]
+                w("".join(f"[{g}] = gleichzeitig: {dn(ns)}\n" for g, ns in by_group.items())
+                  + "".join(f"[kette{k}] = nacheinander: {' → '.join(disp.get(n, n) for n in ln)}\n" for k, ln in enumerate(s["seq"], 1)))
+                ths = [threading.Thread(target=fn, args=a) for fn, a in jobs]
+                for t in ths:
+                    t.start()
+                for t in ths:
+                    t.join()
+                bad = [n for n in names if n not in good]
+                if bad:
+                    stop = i < len(plan)
+                    w(f"\n✗ Stufe {i} nicht fehlerfrei: {dn(bad)}"
+                      + (" – spätere Stufen werden nicht ausgeführt." if stop else "") + "\n")
+                else:
+                    w(f"\n✓ Stufe {i} fertig: {dn(names)} ({now()}).\n")
+            for n in skipped:  # fuer die Maschinenliste: Grund je Maschine
+                w(f'fatal: [{n}] => {{"msg": "nicht aktualisiert – vorherige Maschine bzw. Stufe fehlgeschlagen"}}\n')
+            total = sum(len(s["par"]) + sum(len(ln) for ln in s["seq"]) for s in plan)
+            w(f"\nFertig: {len(good)} von {total} aktualisiert"
+              + (f", {len(skipped)} wegen Abhängigkeit übersprungen" if skipped else "") + ".\n")
+        finish_run(rid, "ok" if len(good) == total else "Fehler")
+    except Exception as ex:  # noqa: BLE001
+        with open(p("runs", rid + ".log"), "a") as log:
+            log.write(f"\nFehler: {ex}\n")
+        finish_run(rid, "Fehler")
+    finally:
+        os.unlink(inv)
+    names = list(dict.fromkeys(ran))
+    if names:  # Spalte "Updates" gleich aktualisieren
+        adhoc_job(new_run("facts", ",".join(names), "Info Device nach Installation: " + ", ".join(names), names), "facts", names)
+        updates_job(new_run("updates", ",".join(names), "Updates prüfen nach Installation: " + ", ".join(names), names), names)
+
+
+@app.post("/update-optionen")
+@admin_required
+def upd_options():
+    """Update-Optionen speichern: Stufe, Nacheinander-Gruppe und Reihenfolge je Maschine, dazu "nur einzeln"."""
+    f = request.form
+    known = {h["name"] for h in hosts()}
+    names = [n for n in dict.fromkeys(f.getlist("n")) if n in known]
+    with LOCK:
+        d = load("updorder.json", {})
+        ho = {k: v for k, v in (d.get("hosts") or {}).items() if k in known}
+        for i, n in enumerate(names):
+            try:
+                st = max(1, min(99, int(f.get("st_" + n) or 1)))
+            except ValueError:
+                st = 1
+            seq = clean(f.get("seq_" + n), 40)
+            if st == 1 and not seq:
+                ho.pop(n, None)
+            else:
+                ho[n] = {"st": st, "seq": seq, "pos": i}
+        d["hosts"] = ho
+        save("updorder.json", d)
+        hl = load("hosts.json", [])
+        for h in hl:
+            if h["name"] in names:
+                h["no_mass"] = bool(f.get("nm_" + h["name"]))
+        save("hosts.json", hl)
+    flash("Update-Optionen gespeichert.", "ok")
+    return redirect((request.referrer or "/").split("#")[0] + "#upd")
 
 
 @app.post("/massen")
@@ -1842,7 +2048,7 @@ def mass_action():
                 save("schedule.json", plans)
             flash(f"Update von {len(sel)} Maschine(n) geplant für {when.strftime('%d.%m.%Y %H:%M')}.", "ok")
             return redirect(request.referrer or "/")
-        started = launch_mass("update", sel, "Auswahl")
+        started = launch_update(sel, "Auswahl")
     else:
         sel = [h for h in visible_hosts() if h.get("enabled", True) and h.get("address") and (not grp or h["group"] == grp)
                and (not loc or h.get("location") == loc) and (not stat or status_key(h, st.get(h["name"], {})) == stat)
@@ -1850,12 +2056,12 @@ def mass_action():
         # Update und Update Check nur dort, wo Updates offen sind (ohne Updates gibt es nichts zu pruefen)
         sel = [h for h in sel if (st.get(h["name"], {}).get("upd") or {}).get("ok") and st[h["name"]]["upd"].get("count")
                and (kind == "check" or not h.get("no_mass"))]
-        started = launch_mass(kind, sel, label)
+        started = launch_update(sel, label) if kind == "update" else launch_mass(kind, sel, label)
     if not started:
         flash("Keine passende Maschine mit offenen Updates.", "err")
     else:
         flash(("Probelauf" if kind == "check" else "Installation") + " gestartet – " + ", ".join(started)
-              + " Maschine(n). Fortschritt unter „Läufe“.", "ok")
+              + ". Fortschritt unter „Läufe“.", "ok")
     return redirect(request.referrer or "/")
 
 
@@ -1903,7 +2109,7 @@ def schedule_loop():
                         start_reboot(stages, int(x.get("wait") or 0))
                     continue
                 sel = [h for h in hosts() if h["name"] in act and h["name"] in set(x["names"])]
-                launch_mass("update", sel, "geplant " + x["when"][8:10] + "." + x["when"][5:7] + ". " + x["when"][11:])
+                launch_update(sel, "geplant " + x["when"][8:10] + "." + x["when"][5:7] + ". " + x["when"][11:])
         except Exception:  # noqa: BLE001
             pass
 
@@ -6803,14 +7009,14 @@ function rbSubmit(f){var sts=rbStages();if(!sts.length)return false;
  return confirm('Jetzt in Stufen neu starten?\\n\\n'+sts.map(function(s,i){return 'Stufe '+(i+1)+': '+s.join(', ')}).join('\\n'))}
 </script>
 <dialog id="dlg-upd"><form method="post" action="/massen" onsubmit="return updSubmit(this)"><input type="hidden" name="csrf" value="{{csrf}}"><input type="hidden" name="kind" value="update"><input type="hidden" name="pick" value="1">
-<h2 style="margin:0 0 4px;color:var(--text)">Updates installieren</h2>
+<h2 style="margin:0 0 4px;color:var(--text)">Updates installieren{% if admin %} <button type="button" class="small" style="float:right" title="Stufen, Nacheinander-Gruppen und „nur einzeln“ festlegen" onclick="document.getElementById('dlg-updopt').showModal()">&#9881; Update-Optionen</button>{% endif %}</h2>
 <div class="small mut" style="margin-bottom:8px">Maschinen mit offenen Updates{{ ' (aktueller Filter)' if (grp or loc or stat or updf) }} · ohne Neustart · <a href="#" onclick="updAll(true);return false">alle</a> · <a href="#" onclick="updAll(false);return false">keine</a></div>
 <div style="max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:8px"><table class="dlg">
 {% for r in upd_rows %}{% set u = r.st.upd %}<tr><td style="width:1%"><input type="checkbox" class="updh" name="host" value="{{ r.name }}" id="uh-{{ loop.index }}" {{ 'disabled' if r.run else ('' if r.no_mass else 'checked') }} onchange="updCount()"></td>
-<td><label for="uh-{{ loop.index }}" class="plain"><b>{{ r.display or r.name }}</b>{% if r.run %} <a class="st-run small" href="/laeufe/{{ r.run.id }}" title="seit {{ r.run.start[11:16] }}">{{ 'Update läuft bereits' if r.run.what == 'Update läuft' else r.run.what }}</a>{% elif r.no_mass %} <span class="st-warn small">nur einzeln</span>{% endif %}</label><div class="mut small">&#128205; {{ r.location }}</div></td>
+<td><label for="uh-{{ loop.index }}" class="plain"><b>{{ r.display or r.name }}</b>{% if r.run %} <a class="st-run small" href="/laeufe/{{ r.run.id }}" title="seit {{ r.run.start[11:16] }}">{{ 'Update läuft bereits' if r.run.what == 'Update läuft' else r.run.what }}</a>{% elif r.no_mass %} <span class="st-warn small">nur einzeln</span>{% endif %}</label><div class="mut small">&#128205; {{ r.location }}{% set o = updopt.get(r.name, {}) %}{% if (o.st or 1) > 1 %} · Stufe {{ o.st }}{% endif %}{% if o.seq %} · nacheinander: {{ o.seq }}{% endif %}</div></td>
 <td><span class="tag {{ r.group }}">{{ r.group }}</span></td>
 <td class="small" style="white-space:nowrap"><span class="st-warn">{{ u.count }} Update{{ 's' if u.count != 1 }}</span>{% if u.security %}<div class="st-err">{{ u.security }} Sicherheit</div>{% endif %}</td></tr>{% endfor %}
-</table></div>
+</table></div><div class="small" id="upd-sum" style="margin-top:8px"></div>
 <div class="when"><label class="plain"><input type="radio" name="mode" value="jetzt" checked onchange="updCount()"> sofort starten</label>
 {% if can.plan %}<label class="plain"><input type="radio" name="mode" value="plan" id="upd-plan" onchange="updCount()"> geplant am</label>{% else %}<input type="radio" id="upd-plan" hidden disabled>{% endif %}
 <input type="datetime-local" name="when" id="upd-when" {{ '' if can.plan else 'hidden' }} min="{{ now_min }}" style="width:auto" onfocus="document.getElementById('upd-plan').checked=true;updCount()" onchange="document.getElementById('upd-plan').checked=true;updCount()"></div>
@@ -6819,15 +7025,49 @@ function rbSubmit(f){var sts=rbStages();if(!sts.length)return false;
 </form></dialog>
 <script>
 function updAll(v){document.querySelectorAll('.updh:not(:disabled)').forEach(function(c){c.checked=v});updCount()}
+var UPO={{ updopt|tojson }},UDISP={{ udisp|tojson }};
+function updPlan(names){var st={};names.forEach(function(n){var o=UPO[n]||{},k=Math.max(1,parseInt(o.st,10)||1),g=(o.seq||'').trim().toLowerCase(),s=st[k]=st[k]||{par:[],seq:{}};
+  if(g)(s.seq[g]=s.seq[g]||[]).push(n);else s.par.push(n)});
+ return Object.keys(st).map(Number).sort(function(a,b){return a-b}).map(function(k){var s=st[k],lanes=[];
+  Object.keys(s.seq).forEach(function(g){var ns=s.seq[g].slice().sort(function(a,b){var pa=(UPO[a]||{}).pos,pb=(UPO[b]||{}).pos;return (pa==null?9999:pa)-(pb==null?9999:pb)});
+   if(ns.length>1)lanes.push(ns);else s.par.push(ns[0])});return {par:s.par,seq:lanes}})}
+function updPlanText(pl,sep,html){var d=function(n){var t=UDISP[n]||n;return html?t.replace(/&/g,'&amp;').replace(/</g,'&lt;'):t};
+ return pl.map(function(s,i){return (pl.length>1?(html?'<b>Stufe '+(i+1)+':</b> ':'Stufe '+(i+1)+': '):'')+s.par.map(d).concat(s.seq.map(function(l){return '('+l.map(d).join(' → ')+')'})).join(' + ')}).join(sep)}
+function updNames(){return [].slice.call(document.querySelectorAll('.updh:checked')).map(function(c){return c.value})}
 function updCount(){var n=document.querySelectorAll('.updh:checked').length,pl=document.getElementById('upd-plan').checked,b=document.getElementById('upd-go');
- b.textContent=(pl?'Planen':'Jetzt installieren')+' ('+n+')';b.disabled=!n}
+ var p=updPlan(updNames()),ord=p.length>1||p.some(function(s){return s.seq.length});
+ document.getElementById('upd-sum').innerHTML=ord?'<span class="mut">Ablauf laut Update-Optionen – (…) = nacheinander:</span><br>'+updPlanText(p,' &nbsp;→&nbsp; ',true):(n>1?'<span class="mut">alle gleichzeitig</span>':'');
+ b.textContent=(pl?'Planen':'Jetzt installieren')+' ('+n+(p.length>1?' in '+p.length+' Stufen':'')+')';b.disabled=!n}
 function updSubmit(f){var n=f.querySelectorAll('.updh:checked').length;if(!n)return false;
+ var p=updPlan(updNames()),ord=p.length>1||p.some(function(s){return s.seq.length});
  if(document.getElementById('upd-plan').checked){var w=document.getElementById('upd-when').value;
   if(!w){alert('Bitte Datum und Uhrzeit angeben.');return false}
   if(new Date(w)<=new Date()){document.getElementById('upd-when').setCustomValidity('Zeitpunkt liegt in der Vergangenheit');document.getElementById('upd-when').reportValidity();document.getElementById('upd-when').setCustomValidity('');return false}
   return true}
- return confirm('Updates jetzt auf '+n+' Maschine(n) installieren (ohne Neustart)?')}
+ return confirm('Updates jetzt auf '+n+' Maschine(n) installieren (ohne Neustart)?'+(ord?'\\n\\n'+updPlanText(p,'\\n'):''))}
 </script>
+{% if admin %}<dialog id="dlg-updopt"><form method="post" action="/update-optionen"><input type="hidden" name="csrf" value="{{csrf}}">
+<h2 style="margin:0 0 4px;color:var(--text)">Update-Optionen</h2>
+<div class="small mut" style="margin-bottom:8px">Gilt für „Update alle“ und geplante Updates.
+<b>Stufe</b>: kleinere Zahl zuerst – die nächste Stufe startet erst, wenn alle der vorigen fehlerfrei fertig sind (Abhängigkeit).
+<b>Nacheinander</b>: Maschinen mit gleichem Eintrag werden innerhalb ihrer Stufe nie gleichzeitig aktualisiert, sondern in der Reihenfolge dieser Liste (&#9650;&#9660;); schlägt eine fehl, folgen die übrigen nicht.
+<b>Nur einzeln</b>: bei „Update alle“ nicht vorausgewählt (z. B. Docker-Host).</div>
+<div style="max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px"><table class="dlg" id="uo-list">
+<tr><th>Maschine</th><th></th><th>Stufe</th><th>Nacheinander</th><th>Nur einzeln</th><th></th></tr>
+{% for r in opt_rows %}{% set o = updopt.get(r.name, {}) %}<tr><td><input type="hidden" name="n" value="{{ r.name }}"><b>{{ r.display or r.name }}</b><div class="mut small">&#128205; {{ r.location }}</div></td>
+<td><span class="tag {{ r.group }}">{{ r.group }}</span></td>
+<td style="width:1%"><input type="number" name="st_{{ r.name }}" min="1" max="99" value="{{ o.st or 1 }}" style="width:58px;padding:4px 6px" title="Stufe – kleinere Zahl zuerst"></td>
+<td style="width:1%"><input name="seq_{{ r.name }}" value="{{ o.seq or '' }}" list="uo-seqs" maxlength="40" placeholder="z. B. StarWind" style="width:150px;padding:4px 6px" title="gleicher Eintrag = nie gleichzeitig"></td>
+<td style="width:1%;text-align:center"><input type="checkbox" name="nm_{{ r.name }}" value="1" style="width:auto" {{ 'checked' if r.no_mass }}></td>
+<td style="white-space:nowrap;width:1%"><button type="button" class="small" title="nach oben" onclick="uoMove(this,-1)">&#9650;</button> <button type="button" class="small" title="nach unten" onclick="uoMove(this,1)">&#9660;</button></td></tr>{% endfor %}
+</table></div><datalist id="uo-seqs">{% for s in seqs %}<option value="{{ s }}">{% endfor %}</datalist>
+<p style="text-align:right;margin:12px 0 0"><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button> <button class="acc">Speichern</button></p>
+</form></dialog>
+<script>
+function uoMove(b,d){var tr=b.closest('tr'),o=d<0?tr.previousElementSibling:tr.nextElementSibling;if(!o||!o.querySelector('input[name=n]'))return;
+ if(d<0)tr.parentNode.insertBefore(tr,o);else tr.parentNode.insertBefore(o,tr)}
+if(location.hash=='#upd'){history.replaceState(null,'',location.pathname+location.search);var _u=document.getElementById('dlg-upd');if(_u){_u.showModal();updCount()}}
+</script>{% endif %}
 {% if running %}<div class="flash ok">Läuft gerade: {% for r in running %}<a href="/laeufe/{{r.id}}">{{ r.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %} – Seite aktualisiert sich selbst.</div>{% endif %}
 <table class="auto"><tr><th><select class="thsel{{ ' on' if stat }}" onchange="location=this.value" title="nach Status filtern">
  <option value="{{ qs(gruppe=grp, standort=loc, updates=updf) }}">Status: alle</option>
