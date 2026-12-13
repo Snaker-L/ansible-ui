@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.23"
+__version__ = "1.4.24"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -6088,11 +6088,11 @@ def sophos_ssh(host, port, cmd, t=60):
         buf[0] = b""
         one = cmd.replace("\\\n", " ").replace("\n", " ")
         send(f"echo ANSIUI_BEGIN; {one}; echo ANSIUI_END")
-        m = until(rb"\nANSIUI_BEGIN\r?\n(.*?)\r?\nANSIUI_END", t)
+        m = until(rb"\nANSIUI_BEGIN\r?\n(?:(.*?)\r?\n)?ANSIUI_END", t)  # auch leere Ausgabe (BEGIN direkt vor END)
         if not m:
             raise DhcpError("Die Sophos-Shell hat nicht geantwortet (Zeitüberschreitung).")
         send("exit")
-        return m[1].decode("utf-8", "replace").replace("\r\n", "\n")
+        return (m[1] or b"").decode("utf-8", "replace").replace("\r\n", "\n")
     finally:
         pr.kill()
         os.close(mfd)
@@ -6100,7 +6100,10 @@ def sophos_ssh(host, port, cmd, t=60):
 
 def sophos_ssh_leases(s):
     """Dynamische Leases der Sophos per SSH (ISC dhcpd / Kea) - nur die dynamischen, Reservierungen liefert die API."""
-    r = parse_lease_files(sophos_ssh(s["host"], s.get("ssh_port") or 22, LEASE_CMD))
+    out = sophos_ssh(s["host"], s.get("ssh_port") or 22, LEASE_CMD)
+    if "##FILE " not in out:
+        raise DhcpError("Keine Lease-Datei auf der Firewall gefunden.")
+    r = parse_lease_files(out)
     return [x for x in r["leases"] if x.get("kind") == "dynamic"]
 
 
@@ -6279,11 +6282,11 @@ def dhcp_fritzbox(s):
 
 
 # Lease-/Konfigurationsdateien, die per SSH gelesen werden (erste Treffer; sonst Suche in /var und /etc)
-LEASE_CMD = r"""F=0; for f in /var/lib/dhcp/dhcpd.leases /var/lib/dhcpd/dhcpd.leases /var/db/dhcpd.leases /var/dhcpd/var/db/dhcpd.leases \
+LEASE_CMD = r"""F=0; for f in /tmp/dhcpv4/dhcpd.leases /var/lib/dhcp/dhcpd.leases /var/lib/dhcpd/dhcpd.leases /var/db/dhcpd.leases /var/dhcpd/var/db/dhcpd.leases \
  /var/lib/misc/dnsmasq.leases /tmp/dhcp.leases /etc/pihole/dhcp.leases /var/lib/kea/kea-leases4.csv /var/db/kea/dhcp4.leases \
  /var/lib/kea/dhcp4.leases /etc/dhcp/dhcpd.conf /etc/dhcpd.conf /var/dhcpd/etc/dhcpd.conf /etc/dnsmasq.conf /etc/dnsmasq.d/*.conf \
- /etc/config/dhcp /etc/kea/kea-dhcp4.conf /usr/local/etc/kea/kea-dhcp4.conf; do [ -r "$f" ] && { echo "##FILE $f"; tail -c 3000000 "$f"; F=1; }; done; \
- [ $F = 0 ] && for f in $(find /var /etc -maxdepth 7 \( -name 'dhcpd*.leases' -o -name 'dhcpd*.conf' \) 2>/dev/null | head -6); do \
+ /etc/config/dhcp /etc/kea/kea-dhcp4.conf /usr/local/etc/kea/kea-dhcp4.conf /cfs/system/dhcp/dhcpd.conf; do [ -r "$f" ] && { echo "##FILE $f"; tail -c 3000000 "$f"; F=1; }; done; \
+ [ $F = 0 ] && for f in $(find /var /etc /tmp /cfs -maxdepth 7 \( -name 'dhcpd*.leases' -o -name 'dhcpd*.conf' \) 2>/dev/null | head -6); do \
  echo "##FILE $f"; tail -c 3000000 "$f"; done; true"""
 WIN_DHCP_PS = ("$s=@(Get-DhcpServerv4Scope); $l=@($s|%{Get-DhcpServerv4Lease -ScopeId $_.ScopeId}); "
                "$g=@{}; Get-DhcpServerv4OptionValue -ErrorAction SilentlyContinue|%{$g[[int]$_.OptionId]=@($_.Value)}; "
