@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.21"
+__version__ = "1.4.22"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -4405,6 +4405,14 @@ def host_macs(name):
     return out
 
 
+def retired(ents, nets, ip, nid, mac):
+    """True, wenn das Geraet auf dieser IP als "Außer Betrieb" markiert ist (gleiche MAC oder MAC unbekannt):
+    dann legen Abgleich, Scan und DHCP-Mithoeren dafuer keinen neuen Eintrag an."""
+    mac = norm_mac(mac or "")
+    return any(e["ip"] == ip and e.get("kind") == "alt" and (nid is None or (entry_net(e, nets) or {}).get("id") == nid)
+               and (not mac or not norm_mac(e.get("mac") or "") or norm_mac(e["mac"]) == mac) for e in ents)
+
+
 def add_alias(e, *names):
     """Weitere Namen einer IP merken (Kurzform, ohne Dubletten und ohne den Hauptnamen). True bei Aenderung."""
     al = list(e.get("aliases") or [])
@@ -4553,7 +4561,7 @@ def dhcp_auto_add(mac, ip, name):
                 e["mac"] = e.get("mac") or mac
                 e["name"] = e.get("name") or name
                 ch = True
-        if not ex:
+        if not ex and not retired(ents, d["nets"], ip, n["id"], mac):
             ents.append({"id": uuid.uuid4().hex[:10], "ip": ip, "name": name, "mac": mac, "mac_fake": False, "dns": "", "domain": "",
                          "func": "", "kind": scan_kind(n, ip), "new_ip": "", "host": "", "note": "", "changed": now(),
                          "auto": "scan", "nid": n["id"]})
@@ -5239,7 +5247,7 @@ def netplan_scan_job(nid):
                     if (e.get("note") or "").startswith("Scan: "):
                         e["note"] = ""
                     updated += ch
-                if ex or x["ip"] in hostips:
+                if ex or x["ip"] in hostips or retired(ents, d["nets"], x["ip"], nid, mac):
                     continue
                 ne = {"id": uuid.uuid4().hex[:10], "ip": x["ip"], "name": name, "mac": mac, "mac_fake": False,
                       "dns": x["dns"], "domain": "", "func": "", "kind": scan_kind(n, x["ip"]), "new_ip": "", "host": "",
@@ -6316,6 +6324,8 @@ def dhcp_sync():
                 ln = lease_net(sid, x["ip"])
                 if not ok(sid, ln):
                     continue
+                if retired(ents, nets, x["ip"], ln["id"] if ln else None, x["mac"]):
+                    continue  # stillgelegt: nicht wieder anlegen, ein schon angelegter Auto-Eintrag wird unten entfernt
                 current.add((sid, x["ip"]))
                 kind = kinds[x["kind"]]
                 have = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt"
@@ -6822,7 +6832,7 @@ function updSubmit(f){var n=f.querySelectorAll('.updh:checked').length;if(!n)ret
 <table class="auto"><tr><th><select class="thsel{{ ' on' if stat }}" onchange="location=this.value" title="nach Status filtern">
  <option value="{{ qs(gruppe=grp, standort=loc, updates=updf) }}">Status: alle</option>
  {% for k, v in slabels.items() %}<option value="{{ qs(gruppe=grp, standort=loc, status=k, updates=updf) }}" {{ 'selected' if stat==k }}>{{ v }} ({{ scounts[k] }})</option>{% endfor %}
-</select></th><th>Name</th><th>Standort</th><th>Gruppe</th><th>Adresse</th><th style="min-width:230px">Betriebssystem</th><th style="white-space:nowrap;min-width:90px">CPU / RAM</th><th>Laufzeit</th><th><select class="thsel{{ ' on' if updf }}" onchange="location=this.value" title="nach Updates filtern">
+</select></th><th>Name</th><th>Standort</th><th>Gruppe</th><th>Adresse</th><th style="min-width:200px">Betriebssystem</th><th style="white-space:nowrap;min-width:90px">CPU / RAM</th><th>Laufzeit</th><th><select class="thsel{{ ' on' if updf }}" onchange="location=this.value" title="nach Updates filtern">
  <option value="{{ qs(gruppe=grp, standort=loc, status=stat) }}">Updates: alle</option>
  {% for k, v in ulabels.items() %}<option value="{{ qs(gruppe=grp, standort=loc, status=stat, updates=k) }}" {{ 'selected' if updf==k }}>{{ v }} ({{ ucounts[k] }})</option>{% endfor %}
 </select></th><th style="white-space:nowrap">Update-Aktion</th><th style="white-space:nowrap">Letzter Kontakt</th><th>Aktionen</th></tr>
@@ -6830,13 +6840,13 @@ function updSubmit(f){var n=f.querySelectorAll('.updh:checked').length;if(!n)ret
 <td>{% if not r.enabled %}<span class="dot"></span><span class="mut small">inaktiv</span>
  {% elif r.st.ping_time %}<span class="dot {{ 'ok' if r.st.ping_ok else 'err' }}"></span><span class="small {{ 'st-ok' if r.st.ping_ok else 'st-err' }}">{{ 'erreichbar' if r.st.ping_ok else 'Fehler' }}</span>
  {% else %}<span class="dot"></span><span class="mut small">unbekannt</span>{% endif %}</td>
-<td><a href="/maschine/{{ r.name }}"><b>{{ r.display or r.name }}</b></a>{% if r.notes %}<div class="mut small">{{ r.notes }}</div>{% endif %}</td>
+<td style="white-space:nowrap"><a href="/maschine/{{ r.name }}"><b>{{ r.display or r.name }}</b></a>{% if r.notes %}<div class="mut small" style="white-space:normal">{{ r.notes }}</div>{% endif %}</td>
 <td style="white-space:nowrap">&#128205; {{ r.location }}</td>
 <td><span class="tag {{ r.group }}">{{ r.group }}</span></td>
 <td>{% if not r.addrs %}–{% elif r.addrs|length == 1 %}{{ r.addrs[0] }}{% if r.port %}<span class="mut small">:{{ r.port }}</span>{% endif %}
  {% else %}{% set via = r.st.via %}{% for a in r.addrs %}<div class="{{ '' if via and via.ok and via.addr == a else 'mut small' }}">{{ a }}{% if loop.first and r.port %}<span class="mut small">:{{ r.port }}</span>{% endif %}{% if via and via.ok and via.addr == a %} <span class="st-ok small" title="zuletzt erreicht {{ via.time }}">&#10003; aktiv</span>{% endif %}</div>{% endfor %}
  {% if via and not via.ok %}<div class="st-err small">keine Adresse erreichbar ({{ via.time[11:16] }})</div>{% endif %}{% endif %}<div class="mut small">{{ r.prof }}{% if r.user %} · {{ r.user }}{% endif %}{% if not r.prof_own %} <i>(Standard)</i>{% endif %}</div></td>
-<td style="min-width:230px">{{ (r.sum.os or '–')|replace('Microsoft ', '') }}{% if r.sum.kernel %}<div class="mut small">{{ r.sum.kernel }}</div>{% endif %}</td>
+<td style="min-width:200px">{{ (r.sum.os or '–')|replace('Microsoft ', '') }}{% if r.sum.kernel %}<div class="mut small">{{ r.sum.kernel }}</div>{% endif %}</td>
 <td style="white-space:nowrap">{% if r.sum.cpu %}{{ r.sum.cpu }} vCPU<div class="mut small">{{ r.sum.ram }}</div>{% else %}–{% endif %}</td>
 <td>{{ r.sum.uptime or '–' }}</td>
 <td class="small" style="white-space:nowrap"><div>{% if r.lastfail and not r.run %}<div style="margin-bottom:4px;white-space:normal;max-width:260px"><a class="st-err" href="/laeufe/{{ r.lastfail.id }}">&#10007; {{ r.lastfail.what }} {{ r.lastfail.time }} {{ r.lastfail.verb }}</a>{% if r.lastfail.why and r.lastfail.why != 'abgebrochen' %}<div class="st-err" style="opacity:.8">{{ r.lastfail.why }}</div>{% endif %}</div>{% endif %}{% if r.run %}<div style="margin-bottom:4px"><a class="st-run" href="/laeufe/{{ r.run.id }}" title="seit {{ r.run.start }}"><span class="spin">&#10227;</span> {{ r.run.what }}…</a></div>{% endif %}{% set u = r.st.upd %}{% if not u %}<span class="mut">–</span>
