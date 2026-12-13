@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.20"
+__version__ = "1.4.21"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -6321,6 +6321,13 @@ def dhcp_sync():
                 have = [e for e in ents if e["ip"] == x["ip"] and e.get("kind") != "alt"
                         and (ln is None or (entry_net(e, nets) or {}).get("id") == ln["id"])]
                 for e in have:
+                    lmac, emac = norm_mac(x["mac"]), norm_mac(e.get("mac") or "")
+                    if lmac and emac and lmac != emac and not e.get("mac_fake"):
+                        # anderes Geraet auf dieser IP: Name, MAC und Kurznamen des alten Geraets gelten nicht mehr
+                        e.update(name=x["name"] or "", mac=x["mac"], aliases=[], changed=stamp)
+                    elif x["name"] and e.get("auto") and (e.get("name") or "").lower() != x["name"].lower():
+                        e.update(name=x["name"], changed=stamp)  # in der Firewall umbenannt: der Name dort gilt
+                        e["aliases"] = [a for a in e.get("aliases") or [] if a.lower() != x["name"].lower()]
                     for k in ("name", "mac"):
                         if x[k] and not e.get(k):
                             e[k] = x[k]
