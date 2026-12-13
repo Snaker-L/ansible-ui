@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.24"
+__version__ = "1.4.25"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -1421,10 +1421,16 @@ def rename_in_perms(kind, old, new):
         with LOCK:
             d = load("updorder.json", {})
             ho = d.get("hosts") or {}
-            if old in ho:
+            ch = old in ho
+            if ch:
                 v = ho.pop(old)
                 if new:
                     ho[new] = v
+            for v in ho.values():  # Verweise "nach <Maschine>" und Gruppennamen
+                for k in ("after", "seq"):
+                    if v.get(k) == old and (new or k == "after"):  # Gruppenname bleibt beim Loeschen gueltig
+                        v[k], ch = new or "", True
+            if ch:
                 d["hosts"] = ho
                 save("updorder.json", d)
 
@@ -1593,11 +1599,7 @@ def index():
                                          or set(x["names"]) <= {h["name"] for h in visible_hosts()}], key=lambda x: x["when"]),
                            now_min=datetime.datetime.now().strftime("%Y-%m-%dT%H:%M"),
                            disp={h["name"]: display_name(h) for h in hosts()}, udisp=upd_disp(), updopt=uo,
-                           opt_rows=sorted([r for r in rows if r.get("enabled", True) and r.get("address")],
-                                           key=lambda r: (int(uo.get(r["name"], {}).get("st") or 1),
-                                                          (uo.get(r["name"], {}).get("seq") or "").lower(),
-                                                          uo.get(r["name"], {}).get("pos", 9999))),
-                           seqs=sorted({v["seq"] for v in uo.values() if v.get("seq")}, key=str.lower))
+                           opt_rows=[r for r in rows if r.get("enabled", True) and r.get("address")])
 
 
 STATUS_LABELS = {"ok": "erreichbar", "fehler": "Fehler", "unbekannt": "unbekannt", "inaktiv": "inaktiv"}
@@ -1983,23 +1985,56 @@ def update_staged_job(rid, plan):
 @app.post("/update-optionen")
 @admin_required
 def upd_options():
-    """Update-Optionen speichern: Stufe, Nacheinander-Gruppe und Reihenfolge je Maschine, dazu "nur einzeln"."""
+    """Update-Optionen speichern: Stufe und "nach <Maschine>" je Maschine, dazu "nur einzeln".
+    Aus den "nach"-Angaben entstehen Nacheinander-Gruppen (alle verbundenen Maschinen, nie gleichzeitig);
+    die Reihenfolge darin ergibt sich aus der Kette (erst die Maschine, nach der eine andere kommt)."""
     f = request.form
     known = {h["name"] for h in hosts()}
     names = [n for n in dict.fromkeys(f.getlist("n")) if n in known]
+    after = {n: f.get("after_" + n) for n in names if f.get("after_" + n) in set(names) and f.get("after_" + n) != n}
+    grp = {n: n for n in names}  # verbundene Maschinen = eine Gruppe (Name der Gruppe: erste in der Liste)
+
+    def find(n):
+        while grp.get(n, n) != n:
+            n = grp[n]
+        return n
+    for a_, b_ in after.items():
+        ra, rb = find(a_), find(b_)
+        if ra != rb:
+            keep, drop = (ra, rb) if names.index(ra) < names.index(rb) else (rb, ra)
+            grp[drop] = keep
+
+    def depth(n):
+        k, seen = 0, set()
+        while n in after and n not in seen:
+            seen.add(n)
+            n, k = after[n], k + 1
+        return k
+    linked = set(after) | set(after.values())
+
+    def stage(n):
+        try:
+            return max(1, min(99, int(f.get("st_" + n) or 1)))
+        except ValueError:
+            return 1
+
+    def head(n):  # Anfang der Kette: deren Stufe gilt fuer alle "nach"-Maschinen
+        seen = set()
+        while n in after and n not in seen:
+            seen.add(n)
+            n = after[n]
+        return n
     with LOCK:
         d = load("updorder.json", {})
         ho = {k: v for k, v in (d.get("hosts") or {}).items() if k in known}
         for i, n in enumerate(names):
-            try:
-                st = max(1, min(99, int(f.get("st_" + n) or 1)))
-            except ValueError:
-                st = 1
-            seq = clean(f.get("seq_" + n), 40)
-            if st == 1 and not seq:
+            st = stage(head(n))
+            if n in linked:
+                ho[n] = {"st": st, "seq": find(n), "after": after.get(n, ""), "pos": depth(n) * 1000 + i}
+            elif st == 1:
                 ho.pop(n, None)
             else:
-                ho[n] = {"st": st, "seq": seq, "pos": i}
+                ho[n] = {"st": st, "seq": "", "pos": i}
         d["hosts"] = ho
         save("updorder.json", d)
         hl = load("hosts.json", [])
@@ -7016,7 +7051,7 @@ function rbSubmit(f){var sts=rbStages();if(!sts.length)return false;
 <div class="small mut" style="margin-bottom:8px">Maschinen mit offenen Updates{{ ' (aktueller Filter)' if (grp or loc or stat or updf) }} · ohne Neustart · <a href="#" onclick="updAll(true);return false">alle</a> · <a href="#" onclick="updAll(false);return false">keine</a></div>
 <div style="max-height:52vh;overflow:auto;border:1px solid var(--line);border-radius:8px"><table class="dlg">
 {% for r in upd_rows %}{% set u = r.st.upd %}<tr><td style="width:1%"><input type="checkbox" class="updh" name="host" value="{{ r.name }}" id="uh-{{ loop.index }}" {{ 'disabled' if r.run else ('' if r.no_mass else 'checked') }} onchange="updCount()"></td>
-<td><label for="uh-{{ loop.index }}" class="plain"><b>{{ r.display or r.name }}</b>{% if r.run %} <a class="st-run small" href="/laeufe/{{ r.run.id }}" title="seit {{ r.run.start[11:16] }}">{{ 'Update läuft bereits' if r.run.what == 'Update läuft' else r.run.what }}</a>{% elif r.no_mass %} <span class="st-warn small">nur einzeln</span>{% endif %}</label><div class="mut small">&#128205; {{ r.location }}{% set o = updopt.get(r.name, {}) %}{% if (o.st or 1) > 1 %} · Stufe {{ o.st }}{% endif %}{% if o.seq %} · nacheinander: {{ o.seq }}{% endif %}</div></td>
+<td><label for="uh-{{ loop.index }}" class="plain"><b>{{ r.display or r.name }}</b>{% if r.run %} <a class="st-run small" href="/laeufe/{{ r.run.id }}" title="seit {{ r.run.start[11:16] }}">{{ 'Update läuft bereits' if r.run.what == 'Update läuft' else r.run.what }}</a>{% elif r.no_mass %} <span class="st-warn small">nur einzeln</span>{% endif %}</label><div class="mut small">&#128205; {{ r.location }}{% set o = updopt.get(r.name, {}) %}{% if (o.st or 1) > 1 %} · Stufe {{ o.st }}{% endif %}{% if o.after %} · nach {{ udisp.get(o.after, o.after) }}{% endif %}</div></td>
 <td><span class="tag {{ r.group }}">{{ r.group }}</span></td>
 <td class="small" style="white-space:nowrap"><span class="st-warn">{{ u.count }} Update{{ 's' if u.count != 1 }}</span>{% if u.security %}<div class="st-err">{{ u.security }} Sicherheit</div>{% endif %}</td></tr>{% endfor %}
 </table></div><div class="small" id="upd-sum" style="margin-top:8px"></div>
@@ -7053,22 +7088,23 @@ function updSubmit(f){var n=f.querySelectorAll('.updh:checked').length;if(!n)ret
 <h2 style="margin:0 0 4px;color:var(--text)">Update-Optionen</h2>
 <div class="small mut" style="margin-bottom:8px">Gilt für „Update alle“ und geplante Updates.
 <b>Stufe</b>: kleinere Zahl zuerst – die nächste Stufe startet erst, wenn alle der vorigen fehlerfrei fertig sind (Abhängigkeit).
-<b>Nacheinander</b>: Maschinen mit gleichem Eintrag werden innerhalb ihrer Stufe nie gleichzeitig aktualisiert, sondern in der Reihenfolge dieser Liste (&#9650;&#9660;); schlägt eine fehl, folgen die übrigen nicht.
+<b>Nach</b>: die Maschine wird erst aktualisiert, wenn die gewählte fertig ist – nie gleichzeitig, und sie übernimmt deren Stufe. Verbundene Maschinen bilden eine Kette (z. B. Dionysos nach Herakles); schlägt eine fehl, folgen die übrigen nicht.
 <b>Nur einzeln</b>: bei „Update alle“ nicht vorausgewählt (z. B. Docker-Host).</div>
 <div style="max-height:56vh;overflow:auto;border:1px solid var(--line);border-radius:8px"><table class="dlg" id="uo-list">
-<tr><th>Maschine</th><th></th><th>Stufe</th><th>Nacheinander</th><th>Nur einzeln</th><th></th></tr>
+<tr><th>Maschine</th><th></th><th>Stufe</th><th>Nach</th><th>Nur einzeln</th></tr>
 {% for r in opt_rows %}{% set o = updopt.get(r.name, {}) %}<tr><td><input type="hidden" name="n" value="{{ r.name }}"><b>{{ r.display or r.name }}</b><div class="mut small">&#128205; {{ r.location }}</div></td>
 <td><span class="tag {{ r.group }}">{{ r.group }}</span></td>
-<td style="width:1%"><input type="number" name="st_{{ r.name }}" min="1" max="99" value="{{ o.st or 1 }}" style="width:58px;padding:4px 6px" title="Stufe – kleinere Zahl zuerst"></td>
-<td style="width:1%"><input name="seq_{{ r.name }}" value="{{ o.seq or '' }}" list="uo-seqs" maxlength="40" placeholder="z. B. StarWind" style="width:150px;padding:4px 6px" title="gleicher Eintrag = nie gleichzeitig"></td>
-<td style="width:1%;text-align:center"><input type="checkbox" name="nm_{{ r.name }}" value="1" style="width:auto" {{ 'checked' if r.no_mass }}></td>
-<td style="white-space:nowrap;width:1%"><button type="button" class="small" title="nach oben" onclick="uoMove(this,-1)">&#9650;</button> <button type="button" class="small" title="nach unten" onclick="uoMove(this,1)">&#9660;</button></td></tr>{% endfor %}
-</table></div><datalist id="uo-seqs">{% for s in seqs %}<option value="{{ s }}">{% endfor %}</datalist>
+<td style="width:1%"><input type="number" class="uo-st" data-n="{{ r.name }}" onchange="uoStage(this)" name="st_{{ r.name }}" min="1" max="99" value="{{ o.st or 1 }}" style="width:58px;padding:4px 6px" title="Stufe – kleinere Zahl zuerst"></td>
+<td style="width:1%"><select class="uo-af" data-n="{{ r.name }}" name="after_{{ r.name }}" style="width:220px;padding:4px 6px" title="erst nach dieser Maschine aktualisieren (nie gleichzeitig)" onchange="uoAfter(this)"><option value="">– gleichzeitig erlaubt –</option>{% for x in opt_rows if x.name != r.name %}<option value="{{ x.name }}" {{ 'selected' if o.after == x.name }}>nach {{ udisp.get(x.name, x.name) }}</option>{% endfor %}</select></td>
+<td style="width:1%;text-align:center"><input type="checkbox" name="nm_{{ r.name }}" value="1" style="width:auto" {{ 'checked' if r.no_mass }}></td></tr>{% endfor %}
+</table></div>
 <p style="text-align:right;margin:12px 0 0"><button type="button" onclick="this.closest('dialog').close()">Abbrechen</button> <button class="acc">Speichern</button></p>
 </form></dialog>
 <script>
-function uoMove(b,d){var tr=b.closest('tr'),o=d<0?tr.previousElementSibling:tr.nextElementSibling;if(!o||!o.querySelector('input[name=n]'))return;
- if(d<0)tr.parentNode.insertBefore(tr,o);else tr.parentNode.insertBefore(o,tr)}
+function uoEl(c,n){return document.querySelector('#uo-list .'+c+'[data-n="'+CSS.escape(n)+'"]')}
+function uoAfter(s){var p=s.value&&uoEl('uo-st',s.value);if(p){var me=uoEl('uo-st',s.dataset.n);me.value=p.value;uoStage(me)}}
+function uoStage(inp,seen){seen=seen||{};if(seen[inp.dataset.n])return;seen[inp.dataset.n]=1;
+ document.querySelectorAll('#uo-list .uo-af').forEach(function(s){if(s.value==inp.dataset.n){var c=uoEl('uo-st',s.dataset.n);c.value=inp.value;uoStage(c,seen)}})}
 if(location.hash=='#upd'){history.replaceState(null,'',location.pathname+location.search);var _u=document.getElementById('dlg-upd');if(_u){_u.showModal();updCount()}}
 </script>{% endif %}
 {% if running %}<div class="flash ok">Läuft gerade: {% for r in running %}<a href="/laeufe/{{r.id}}">{{ r.title }}</a>{% if not loop.last %}, {% endif %}{% endfor %} – Seite aktualisiert sich selbst.</div>{% endif %}
