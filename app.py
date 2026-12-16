@@ -42,7 +42,7 @@ from flask import Flask, abort, flash, has_request_context, redirect, render_tem
 from werkzeug.security import check_password_hash, generate_password_hash
 from jinja2 import DictLoader
 
-__version__ = "1.4.25"
+__version__ = "1.4.26"
 
 DATA = os.environ.get("DATA_DIR", "/data")
 # Update-Hinweis: GitHub-Repo "besitzer/name" (leer = keine Pruefung), optional Token fuer private Repos
@@ -437,6 +437,7 @@ UPD_CHECK_PB = r"""
 - name: Linux
   hosts: linux
   gather_facts: false
+  strategy: free
   tasks:
     - name: Updates suchen (Linux)
       become: "{{ ansible_become_method is defined }}"
@@ -448,7 +449,7 @@ UPD_CHECK_PB = r"""
         LC_ALL=C; export LC_ALL
         if command -v apt-get >/dev/null 2>&1; then
           echo "PM apt"
-          apt-get update -qq >/dev/null 2>&1 || echo "WARN Paketlisten konnten nicht aktualisiert werden (Root-Rechte?) - Stand der letzten Aktualisierung"
+          timeout 180 apt-get update -qq >/dev/null 2>&1 || echo "WARN Paketlisten konnten nicht aktualisiert werden (Root-Rechte?) - Stand der letzten Aktualisierung"
           apt-get -s -o Debug::NoLocking=1 dist-upgrade 2>/dev/null | grep '^Inst ' | sed 's/^/APT /'
           [ -f /var/run/reboot-required ] && echo REBOOT
         elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
@@ -461,7 +462,7 @@ UPD_CHECK_PB = r"""
           fi
         elif command -v zypper >/dev/null 2>&1; then
           echo "PM zypper"
-          zypper -q --non-interactive refresh >/dev/null 2>&1
+          timeout 180 zypper -q --non-interactive refresh >/dev/null 2>&1
           zypper -q --non-interactive lu 2>/dev/null | awk -F'|' 'NF>=6 && $1 ~ /v/ {gsub(/ /,"",$3); gsub(/ /,"",$4); gsub(/ /,"",$5); print "ZYP "$3" "$4" "$5}'
           zypper -q --non-interactive lp -g security 2>/dev/null | awk -F'|' 'NF>=5 && $1 !~ /Repository/ && $1 !~ /---/ {print "ZSEC"}'
           zypper -q needs-rebooting >/dev/null 2>&1; [ $? -eq 102 ] && echo REBOOT
@@ -474,7 +475,7 @@ UPD_CHECK_PB = r"""
             NEW=$(python3 -c 'import urllib.request,re;t=urllib.request.urlopen("http://deb.debian.org/debian/dists/stable/Release",timeout=15).read(4000).decode();v=re.search(r"^Version: (\S+)",t,re.M);c=re.search(r"^Codename: (\S+)",t,re.M);print((v.group(1).split(".")[0] if v else "")+" "+(c.group(1) if c else ""))' 2>/dev/null)
             echo "REL $ID|$VERSION_ID|$VERSION_CODENAME|$NEW" ;;
           ubuntu)
-            NEW=$(do-release-upgrade -c 2>/dev/null | sed -n "s/^New release '\(.*\)' available.*/\1/p")
+            NEW=$(timeout 30 do-release-upgrade -c 2>/dev/null | sed -n "s/^New release '\(.*\)' available.*/\1/p")
             echo "REL ubuntu|$VERSION_ID|$VERSION_CODENAME|$NEW" ;;
           *)
             echo "REL $ID|$VERSION_ID|$VERSION_CODENAME|" ;;
@@ -485,6 +486,10 @@ UPD_CHECK_PB = r"""
       changed_when: false
       ignore_errors: true
       ansible.builtin.shell: *upd_script
+"""
+# Windows: EINE Suche ueber alle Kategorien (jede Suche dauert Minuten); Funktionsupdates (Kategorie Upgrades)
+# werden danach herausgefiltert. Laeuft als eigener Prozess parallel zu Linux.
+UPD_CHECK_WIN_PB = r"""
 - name: Windows
   hosts: windows
   gather_facts: false
@@ -494,17 +499,10 @@ UPD_CHECK_PB = r"""
       ignore_unreachable: true
       ansible.windows.win_updates:
         state: searched
-        category_names: [SecurityUpdates, CriticalUpdates, UpdateRollups, Updates]
-    - name: Funktionsupdates suchen (Windows)
-      ignore_errors: true
-      ignore_unreachable: true
-      ansible.windows.win_updates:
-        state: searched
-        category_names: [Upgrades]
+        category_names: [SecurityUpdates, CriticalUpdates, UpdateRollups, Updates, Upgrades]
 """
 UPD_TASKS = ("Updates suchen (Linux)", "Updates suchen (Windows)")
 UPD_FALLBACK = "Updates suchen ohne Root (Linux)"
-UPD_FEATURE = "Funktionsupdates suchen (Windows)"
 DISTRO_NAMES = {"debian": "Debian", "raspbian": "Raspberry Pi OS", "ubuntu": "Ubuntu"}
 
 
@@ -575,87 +573,120 @@ def parse_windows_updates(res):
             "reboot": bool(res.get("reboot_required")), "warn": ""}
 
 
+def _win_split(hr):
+    """Windows-Suchergebnis in normale Updates und Funktionsupdates (Kategorie Upgrades) aufteilen."""
+    ups = hr.get("updates") or {}
+    feat = {k: v for k, v in ups.items() if any(str(c).lower() == "upgrades" for c in (v.get("categories") or []))}
+    rest = {k: v for k, v in ups.items() if k not in feat}
+    return {**hr, "updates": rest, "found_update_count": len(rest)}, {"updates": feat}
+
+
 def updates_job(rid, names):
-    """Updates suchen (installiert nichts); Ergebnis je Maschine in status.json -> upd."""
+    """Updates suchen (installiert nichts); Ergebnis je Maschine in status.json -> upd.
+    Linux und Windows laufen als zwei ansible-playbook-Prozesse gleichzeitig; wer fertig ist, wird sofort gespeichert."""
     inv = write_inventory()
-    fd, pb = tempfile.mkstemp(prefix="upd-", suffix=".yml")
-    with os.fdopen(fd, "w") as f:
-        f.write(UPD_CHECK_PB)
+    hs = {h["name"]: h for h in hosts()}
+    win = [n for n in names if (hs.get(n) or {}).get("group") == "windows"]
+    lin = [n for n in names if n not in win]
     log = open(p("runs", rid + ".log"), "w")
-    ok_all = True
-    try:
-        log.write("$ Updates prüfen (nur suchen, nichts installieren): " + ", ".join(names) + "\n\n")
-        log.flush()
-        cmd = ["ansible-playbook", "-i", inv, pb, "--limit", ",".join(names), "--forks", "10"]
-        r = subprocess.run(cmd, capture_output=True, text=True, env=env_json(), timeout=3600)
+    log_lock = threading.Lock()
+    oks = []
+    log.write("$ Updates prüfen (nur suchen, nichts installieren): " + ", ".join(names) + "\n\n")
+    log.flush()
+
+    def part(pbtext, part_names, forks):
+        fd, pb = tempfile.mkstemp(prefix="upd-", suffix=".yml")
+        with os.fdopen(fd, "w") as f:
+            f.write(pbtext)
         try:
-            out = json.loads(r.stdout[r.stdout.index("{"):])
-        except ValueError:
-            out = {}
-            log.write(r.stdout[-5000:] + "\n" + r.stderr[-5000:] + "\n")
-        res, fallback, feature = {}, {}, {}
-        for play in out.get("plays", []):
-            for t in play.get("tasks", []):
-                tname = t.get("task", {}).get("name")
-                if tname in UPD_TASKS:
-                    res.update(t.get("hosts", {}))
-                elif tname == UPD_FALLBACK:
-                    fallback.update({k: v for k, v in t.get("hosts", {}).items() if not v.get("skipped")})
-                elif tname == UPD_FEATURE:
-                    feature.update(t.get("hosts", {}))
-        with LOCK:
-            st = load("status.json", {})
-            for n in names:
-                s = st.setdefault(n, {})
-                prev = s.get("upd") or {}
-                hr = res.get(n)
-                root_err = ""
-                fb = fallback.get(n)
-                if hr is not None and hr.get("failed") and fb and not fb.get("failed"):
-                    # Root-Rechte (sudo/su) fehlgeschlagen, Pruefung ohne Root hat geklappt
-                    root_err = explain((hr.get("module_stdout") or "") + " " + (hr.get("msg") or ""))
-                    hr = fb
-                if hr is None:
-                    u = {"ok": False, "msg": "keine Antwort von Ansible"}
-                elif hr.get("unreachable") or hr.get("failed"):
-                    u = {"ok": False, "msg": explain(" ".join(x for x in (hr.get("module_stdout"), hr.get("msg"), hr.get("stderr"),
-                                                                          hr.get("module_stderr")) if x))}
-                elif "found_update_count" in hr or "updates" in hr:
-                    u = {"ok": True, **parse_windows_updates(hr)}
-                    fr = feature.get(n) or {}
-                    titles = [x.get("title", "") for x in (fr.get("updates") or {}).values()]
-                    u["release"] = {"cur": "", "new": titles[0] if titles else ""}
-                else:
-                    u = {"ok": True, **parse_linux_updates(hr.get("stdout", "")), "release": parse_release(hr.get("stdout", ""))}
-                    if u["pm"] in ("", "unbekannt"):
-                        u = {"ok": False, "msg": "Paketverwaltung nicht erkannt (unterstützt: apt, dnf/yum, zypper)"}
-                    elif root_err:
-                        u["warn"] = ("Ohne Root-Rechte geprüft (" + root_err[:160] + ") – Paketlisten evtl. nicht aktuell. "
-                                     "Root-Passwort im Zugangsprofil prüfen.")
-                u["time"] = now()
-                if u["ok"]:
-                    u["items"] = u["items"][:UPD_MAX_ITEMS]
-                    s["upd"] = u
-                    line = "aktuell" if not u["count"] else f'{u["count"]} Updates, davon {u["security"]} Sicherheit'
-                    log.write(f'{n}: {line}{" – Neustart nötig" if u["reboot"] else ""}\n')
-                else:
-                    ok_all = False
-                    if prev.get("ok") and hr is not None and hr.get("unreachable"):
-                        # nachts ausgeschaltet: letztes Ergebnis behalten, nur vermerken
-                        prev["stale"] = f'{u["time"]}: nicht erreichbar'
-                        s["upd"] = prev
-                    else:
-                        s["upd"] = u
-                    log.write(f'{n}: FEHLER - {u["msg"]}\n')
-            save("status.json", st)
-    except Exception as ex:  # noqa: BLE001
-        log.write(f"Fehler: {ex}\n")
-        ok_all = False
+            oks.append(_updates_part(inv, pb, part_names, forks, log, log_lock))
+        except Exception as ex:  # noqa: BLE001
+            with log_lock:
+                log.write(f"Fehler: {ex}\n")
+            oks.append(False)
+        finally:
+            os.unlink(pb)
+    th = [threading.Thread(target=part, args=a, daemon=True) for a in
+          ((UPD_CHECK_PB, lin, "25"), (UPD_CHECK_WIN_PB, win, "25")) if a[1]]
+    try:
+        for x in th:
+            x.start()
+        for x in th:
+            x.join()
     finally:
         log.close()
         os.unlink(inv)
-        os.unlink(pb)
-        finish_run(rid, "ok" if ok_all else "Fehler")
+        finish_run(rid, "ok" if oks and all(oks) else "Fehler")
+
+
+def _updates_part(inv, pb, names, forks, log, log_lock):
+    ok_all = True
+    cmd = ["ansible-playbook", "-i", inv, pb, "--limit", ",".join(names), "--forks", forks]
+    r = subprocess.run(cmd, capture_output=True, text=True, env=env_json(), timeout=3600)
+    try:
+        out = json.loads(r.stdout[r.stdout.index("{"):])
+    except ValueError:
+        out = {}
+        with log_lock:
+            log.write(r.stdout[-5000:] + "\n" + r.stderr[-5000:] + "\n")
+    res, fallback, feature = {}, {}, {}
+    for play in out.get("plays", []):
+        for t in play.get("tasks", []):
+            tname = t.get("task", {}).get("name")
+            if tname in UPD_TASKS:
+                res.update(t.get("hosts", {}))
+            elif tname == UPD_FALLBACK:
+                fallback.update({k: v for k, v in t.get("hosts", {}).items() if not v.get("skipped")})
+    for k, v in list(res.items()):
+        if "updates" in v and not v.get("failed") and not v.get("unreachable"):
+            res[k], feature[k] = _win_split(v)
+    with LOCK, log_lock:
+        st = load("status.json", {})
+        for n in names:
+            s = st.setdefault(n, {})
+            prev = s.get("upd") or {}
+            hr = res.get(n)
+            root_err = ""
+            fb = fallback.get(n)
+            if hr is not None and hr.get("failed") and fb and not fb.get("failed"):
+                # Root-Rechte (sudo/su) fehlgeschlagen, Pruefung ohne Root hat geklappt
+                root_err = explain((hr.get("module_stdout") or "") + " " + (hr.get("msg") or ""))
+                hr = fb
+            if hr is None:
+                u = {"ok": False, "msg": "keine Antwort von Ansible"}
+            elif hr.get("unreachable") or hr.get("failed"):
+                u = {"ok": False, "msg": explain(" ".join(x for x in (hr.get("module_stdout"), hr.get("msg"), hr.get("stderr"),
+                                                                      hr.get("module_stderr")) if x))}
+            elif "found_update_count" in hr or "updates" in hr:
+                u = {"ok": True, **parse_windows_updates(hr)}
+                fr = feature.get(n) or {}
+                titles = [x.get("title", "") for x in (fr.get("updates") or {}).values()]
+                u["release"] = {"cur": "", "new": titles[0] if titles else ""}
+            else:
+                u = {"ok": True, **parse_linux_updates(hr.get("stdout", "")), "release": parse_release(hr.get("stdout", ""))}
+                if u["pm"] in ("", "unbekannt"):
+                    u = {"ok": False, "msg": "Paketverwaltung nicht erkannt (unterstützt: apt, dnf/yum, zypper)"}
+                elif root_err:
+                    u["warn"] = ("Ohne Root-Rechte geprüft (" + root_err[:160] + ") – Paketlisten evtl. nicht aktuell. "
+                                 "Root-Passwort im Zugangsprofil prüfen.")
+            u["time"] = now()
+            if u["ok"]:
+                u["items"] = u["items"][:UPD_MAX_ITEMS]
+                s["upd"] = u
+                line = "aktuell" if not u["count"] else f'{u["count"]} Updates, davon {u["security"]} Sicherheit'
+                log.write(f'{n}: {line}{" – Neustart nötig" if u["reboot"] else ""}\n')
+            else:
+                ok_all = False
+                if prev.get("ok") and hr is not None and hr.get("unreachable"):
+                    # nachts ausgeschaltet: letztes Ergebnis behalten, nur vermerken
+                    prev["stale"] = f'{u["time"]}: nicht erreichbar'
+                    s["upd"] = prev
+                else:
+                    s["upd"] = u
+                log.write(f'{n}: FEHLER - {u["msg"]}\n')
+        save("status.json", st)
+        log.flush()
+    return ok_all
 
 
 REBOOT_PB = r"""
@@ -6062,7 +6093,7 @@ def sophos_pubkey():
         return f.read().strip()
 
 
-def sophos_ssh(host, port, cmd, t=60):
+def sophos_ssh(host, port, cmd, t=120):
     """Ueber das Konsolenmenue der Sophos (Device Management → Advanced Shell) einen Lese-Befehl ausfuehren.
     Die Menuepunkte werden per Text gesucht - fehlt einer, wird abgebrochen (nie eine Nummer blind waehlen)."""
     import pty
@@ -6074,23 +6105,28 @@ def sophos_ssh(host, port, cmd, t=60):
                            "-o", "ConnectTimeout=10", "-p", str(port or 22), f"admin@{host}"],
                           stdin=sfd, stdout=sfd, stderr=sfd, close_fds=True)
     os.close(sfd)
-    buf = [b""]
+    buf = [bytearray()]
 
-    def until(pat, secs):
+    def until(pat, secs, marker=None):
+        """Warten, bis pat im Empfangenen steht. Mit marker wird nur gesucht, wenn marker gerade angekommen ist -
+        sonst wuerde eine MB-grosse Lease-Datei nach jedem kleinen Stueck komplett neu durchsucht (viel zu langsam)."""
         end = time.time() + secs
+        check = True
         while time.time() < end:
-            m = re.search(pat, buf[0], re.S)
-            if m:
-                return m
+            if check:
+                m = re.search(pat, buf[0], re.S)
+                if m:
+                    return m
             r = select.select([mfd], [], [], 0.5)[0]
             if r:
                 try:
-                    ch = os.read(mfd, 65536)
+                    ch = os.read(mfd, 1 << 20)
                 except OSError:
                     ch = b""
                 if not ch:
                     break
                 buf[0] += ch
+                check = marker is None or marker in buf[0][-(len(ch) + len(marker)):]
             elif pr.poll() is not None:
                 break
         return re.search(pat, buf[0], re.S)
@@ -6112,20 +6148,23 @@ def sophos_ssh(host, port, cmd, t=60):
         m = re.search(r"(\d+)\.\s*Device Management", txt())
         if not m:
             raise DhcpError("Sophos-Konsolenmenü unbekannt („Device Management“ fehlt) – abgebrochen, nichts ausgeführt.")
-        buf[0] = b""
+        buf[0] = bytearray()
         send(m[1])
         if not until(rb"Advanced Shell.*Select Menu Number", 15):
             raise DhcpError("Sophos-Konsolenmenü unbekannt („Advanced Shell“ fehlt) – abgebrochen, nichts ausgeführt.")
         m = re.search(r"(\d+)\.\s*Advanced Shell", txt())
-        buf[0] = b""
+        buf[0] = bytearray()
         send(m[1])
         until(rb"[#$>] ?$", 10)
-        buf[0] = b""
+        buf[0] = bytearray()
         one = cmd.replace("\\\n", " ").replace("\n", " ")
         send(f"echo ANSIUI_BEGIN; {one}; echo ANSIUI_END")
-        m = until(rb"\nANSIUI_BEGIN\r?\n(?:(.*?)\r?\n)?ANSIUI_END", t)  # auch leere Ausgabe (BEGIN direkt vor END)
+        t0 = time.time()
+        m = until(rb"\nANSIUI_BEGIN\r?\n(?:(.*?)\r?\n)?ANSIUI_END", t, marker=b"ANSIUI_END")  # auch leere Ausgabe (BEGIN direkt vor END)
         if not m:
-            raise DhcpError("Die Sophos-Shell hat nicht geantwortet (Zeitüberschreitung).")
+            got = len(buf[0]) // 1024
+            raise DhcpError(f"Die Sophos-Shell hat nicht geantwortet (Zeitüberschreitung nach {int(time.time() - t0)} s, "
+                            f"{got} KB empfangen" + (" – die Ausgabe kam an, aber ohne Ende-Markierung)." if got > 2 else ")."))
         send("exit")
         return (m[1] or b"").decode("utf-8", "replace").replace("\r\n", "\n")
     finally:
